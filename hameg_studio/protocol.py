@@ -27,7 +27,7 @@ IDENTITY_PATTERN = re.compile(r"(?:HAMEG\s*)?(?:HM\s*)?(\d{4}(?:-\d+)?)", re.ASC
 FIRMWARE_PATTERN = re.compile(r"(?:VN\s*)?(\d+\.\d+)", re.ASCII | re.IGNORECASE)
 COMMAND_PATTERN = re.compile(r"#([a-z]{2})([+-]?\d+(?:\.\d+)?)?", re.ASCII | re.IGNORECASE)
 LEVEL_KEYS = {"rl", "tl", "lv"}
-PRIORITY_QUERIES = ("du", "tg", "tl", "cf", "sp", "rl", "db", "vm")
+PRIORITY_QUERIES = ("du", "tg", "tl", "cf", "sp", "rl", "db", "vm", "dm")
 STATE_READ_BUDGET_SECONDS = 3.0
 MISSING_READBACK_RETRY_SECONDS = 10.0
 SINGLE_SHOT_SECONDS = 1.0
@@ -44,6 +44,10 @@ class ProtocolTimeout(ProtocolError):
 
 class ModelMismatch(ProtocolError):
     """The selected serial port responded with a different instrument model."""
+
+
+class RemoteReleaseError(ProtocolError):
+    """The port closed without confirmation that the front panel is available."""
 
 
 class TraceTransferError(ProtocolError):
@@ -221,6 +225,27 @@ class SerialAnalyzer:
             self._change_baud(int(command[3:]))
             return self.baud_rate
 
+        if key == "sp" and self.model == "HM5014-2":
+            previous_mode = self._read_value("vm")
+            if previous_mode not in (3, 4):
+                return self._write_setting(key, value, command, level_unit)
+            current_span = self._read_value("sp")
+            if current_span == int(command[3:]):
+                return current_span
+            if self._read_value("dm") == 1:
+                # Detection accumulates sweeps on one frequency grid. Start a
+                # fresh buffer on the new grid and restore the view even on failure.
+                try:
+                    if self.set_trace_mode(0) != 0:
+                        raise ProtocolError("The instrument did not return to trace A.")
+                    return self._write_setting(key, value, command, level_unit)
+                finally:
+                    if self.set_trace_mode(previous_mode) != previous_mode:
+                        raise ProtocolError("The instrument did not restore the selected trace mode.")
+
+        return self._write_setting(key, value, command, level_unit)
+
+    def _write_setting(self, key, value, command: str, level_unit: int) -> Number:
         setting = self.profile.settings[key]
         try:
             self._acknowledge(command)
@@ -241,20 +266,26 @@ class SerialAnalyzer:
         return int(command[3:])
 
     def set_average(self, enabled: bool) -> int:
-        """Select the analyzer's averaged trace or return to live Signal A."""
-        self._require_remote("vm")
-        separate_detection = "dm" in self.profile.settings
-        started_detection = enabled and separate_detection and self._read_value("dm") == 0
-        if started_detection and self.set_value("dm", 1) != 1:
-            raise ProtocolError("The instrument did not enable Average detection.")
+        return self.set_trace_mode(3 if enabled else 0)
 
-        mode = int(self.set_value("vm", 3 if enabled else 0))
-        if separate_detection:
-            # Restore detection if this request enabled it but the analyzer
-            # declined the averaged display. A confirmed return to A ends AVG.
-            if (started_detection and mode != 3) or (not enabled and mode == 0):
-                if self.set_value("dm", 0) != 0:
-                    raise ProtocolError("The instrument did not stop Average detection.")
+    def set_trace_mode(self, requested: int) -> int:
+        """Average and Max Hold share a detector on the HM5014-2."""
+        self._require_remote("vm")
+        self.profile.settings["vm"].validate(requested)
+        if "dm" not in self.profile.settings:
+            return int(self.set_value("vm", requested))
+        detected_view = requested in (3, 4)
+        leaving_detector = not detected_view and self._read_value("vm") in (3, 4)
+        started_detection = detected_view and self._read_value("dm") == 0
+        if started_detection and self.set_value("dm", 1) != 1:
+            raise ProtocolError("The instrument did not start detection.")
+        mode = int(self.set_value("vm", requested))
+        if mode in (3, 4) and detected_view and self._read_value("dm") == 0:
+            if self.set_value("dm", 1) != 1:
+                raise ProtocolError("The selected trace buffer is not updating.")
+        if mode not in (3, 4) and (leaving_detector or started_detection):
+            if self.set_value("dm", 0) != 0:
+                raise ProtocolError("The instrument did not stop detection.")
         return mode
 
     def capture(self) -> Trace:
@@ -287,6 +318,10 @@ class SerialAnalyzer:
             return self._read_identity()
         if command == "#vn":
             return self._read_firmware()
+        if command == "#dm" and self.model == "HM5530":
+            # Listed as a query in the manual's summary. Firmware support
+            # varies, so only ask for it when the operator uses the console.
+            return self._query_setting("dm")
         if command == "#bm1":
             return self.capture()
         if command in self.profile.actions.values():
@@ -299,11 +334,37 @@ class SerialAnalyzer:
             return
         try:
             if release_remote and self._remote:
-                if self.set_value("kl", 0) != 0:
-                    raise ProtocolError("The instrument still reports remote control enabled.")
+                self._release_remote()
         finally:
             self._remote = False
             self._port.close()
+
+    def _release_remote(self) -> None:
+        # Some sessions finish with RD only, others with a readable KL0.
+        # Send the setter once. Prefer explicit lock state whenever available.
+        def lock_state(line: str) -> bool:
+            return re.fullmatch(r"KL\s*[01]", line, re.IGNORECASE) is not None
+
+        acknowledgment = ""
+        with suppress(ProtocolTimeout):
+            acknowledgment = self._exchange_line(
+                "#kl0", lambda line: line.upper() == "RD" or lock_state(line), allow_idle_line=True
+            )
+        if acknowledgment.endswith("0"):
+            return
+        last_state = acknowledgment
+        for _ in range(2):
+            try:
+                last_state = self._exchange_line("#kl", lock_state, allow_idle_line=True)
+            except ProtocolTimeout:
+                if last_state.upper() == "RD":
+                    return
+            else:
+                if last_state.endswith("0"):
+                    return
+        if last_state.endswith("1"):
+            raise RemoteReleaseError("The instrument still reports remote control enabled.")
+        raise RemoteReleaseError("The instrument did not confirm local control.")
 
     def _probe(self, baud: int) -> bool:
         if baud != self.baud_rate:
@@ -409,6 +470,7 @@ class SerialAnalyzer:
         limit = FRAME_SIZE + MAX_TRACE_PREFIX
         deadline = time.monotonic() + limit * 10 / self.baud_rate + 2.0
         response = bytearray()
+        tail_timeouts = 0
         while len(response) < limit and time.monotonic() < deadline:
             # Read the nominal block first, then allow room for framing bytes
             # before it. CR and RD inside the binary samples are ordinary data.
@@ -416,8 +478,11 @@ class SerialAnalyzer:
             chunk = self._port.read(target - len(response))
             if not chunk:
                 if len(response) >= FRAME_BODY_SIZE:
-                    break
+                    tail_timeouts += 1
+                    if tail_timeouts == 4:  # Four 100 ms serial reads for a fragmented tail.
+                        break
                 continue
+            tail_timeouts = 0
             response.extend(chunk)
             trace = _find_trace(response)
             if trace is not None:
@@ -432,7 +497,8 @@ class SerialAnalyzer:
         raise TraceTransferError(command, self.model, self.firmware, self.baud_rate, bytes(response))
 
     def _exchange_line(
-        self, command: str, accepts: Callable[[str], bool], timeout: float = 1.2
+        self, command: str, accepts: Callable[[str], bool], timeout: float = 1.2,
+        *, allow_idle_line: bool = False,
     ) -> str:
         self._send(command)
         deadline = time.monotonic() + timeout
@@ -446,6 +512,10 @@ class SerialAnalyzer:
                 line.clear()
             elif byte and len(line) < 256:
                 line.extend(byte)
+            elif allow_idle_line and not byte and line:
+                reply = line.decode("ascii", errors="replace").strip()
+                if accepts(reply):
+                    return reply
         raise ProtocolTimeout(f"No expected reply to {command} at {self.baud_rate} baud.")
 
     def _send(self, command: str) -> None:

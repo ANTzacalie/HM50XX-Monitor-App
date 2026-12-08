@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '1.3.2',
+    [string]$Version = '1.5.3',
     [string]$PythonExecutable,
     [string]$InnoCompiler,
     [switch]$SkipInstaller
@@ -124,6 +124,9 @@ try {
     Copy-Item -LiteralPath $pyInstallerLicense -Destination (Join-Path $licenseDirectory 'PyInstaller.txt')
 
     Copy-Item -LiteralPath 'LICENSE', 'README.md' -Destination $applicationDirectory
+    $readmeAssets = Join-Path $applicationDirectory 'doc\readme'
+    New-Item -ItemType Directory -Path $readmeAssets -Force | Out-Null
+    Copy-Item -Path 'doc\readme\*.png' -Destination $readmeAssets
 
     $sourceArchive = Join-Path $distributionDirectory "$applicationName-Source.zip"
     Invoke-BuildCommand $buildPython @('packaging\create_source_archive.py', $sourceArchive)

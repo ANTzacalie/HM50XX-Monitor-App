@@ -22,7 +22,7 @@
   <img src="doc/readme/demo-preview.png" alt="Application demonstration video coming soon" width="900">
 </p>
 
-<p align="center">Final version <strong>1.3.2</strong> · 23/11/2026</p>
+<p align="center">Version <strong>1.5.3</strong> · 09/12/2026</p>
 
 ## Getting started
 
@@ -66,7 +66,8 @@ flowchart TD
     F --> G
     G --> H{"Valid trace body and checksum?"}
     H -->|Yes| I["Plot 2,001 samples and update the marker"]
-    H -->|No| J["Report the error and offer a trace diagnostic"]
+    H -->|No| J["Keep the last verified trace and save diagnostic data"]
+    J -->|Live mode, after a delay| G
     I -->|Live mode| G
 ```
 
@@ -74,9 +75,20 @@ The app sends ASCII commands prefixed with `#` and terminated by a carriage retu
 
 The display uses a ten-by-eight graticule. With verified settings, it maps sample positions to frequency and amplitude. Zero span shows sweep position as a percentage. Memory B and A−B use graticule-relative axes when absolute trace metadata is unavailable.
 
-- Click the graph to place a software marker. Select **Peak** to move it to the highest sample, then use **←** and **→** to move by one sample.
+- Use the **M1 / M2** buttons to choose a software marker. Click the graph to place it, select **Peak** to find the highest sample, or use **←** and **→** to move one sample. **Clear** removes the selected marker.
 - Select **Average** to display averaging performed by the analyzer. Select it again to return to trace A. While paused, select **Capture** to see the new trace.
+- Changing span on the HM5014-2 during active averaging starts a fresh hardware average at the accepted span. The previous average belongs to the old frequency grid.
 - Use **FOCUS** and **INTENS** under **PC display** for trace width and contrast. The instrument's CRT controls are on its front panel.
+
+### Reading peaks and measuring bandwidth
+
+The **Y axis** selector below the graph switches its tick labels between dBm, mW, mV RMS and dBµV. The trace keeps the instrument's logarithmic spacing. The selection is saved on the PC and applies to both models.
+
+Select **f1** (yellow diamond) and click the lower edge of the signal. Switch to **f2** (red square) and click the upper edge. Each card shows its frequency and its level in the selected Y-axis unit. The other three units appear underneath, referenced to the 50 Ω RF input. For example, 0 dBm corresponds to 1 mW, 223.6 mV RMS and 107.0 dBµV.
+
+**BW** above the graph is the red frequency minus the yellow frequency. Coincident markers give zero. A negative reading means the red marker is to the left of the yellow one. Place both markers on a frequency sweep to measure bandwidth. For a −3 dB measurement, use the level readouts to place the markers at the two −3 dB crossings. Both markers keep their sample positions during Live acquisition. **Peak** moves only the selected marker.
+
+At zero span the box shows the tuned center frequency and the marker's position in the sweep. If the absolute reference or scale is unavailable, the box shows a dash for power. An **UNCAL** indicator flags measurements the instrument reports as uncalibrated.
 
 ## Analyzer settings
 
@@ -106,7 +118,7 @@ Numeric center, start, stop, and HM5530 span values accept 0.001 MHz steps. The 
 | Auto resolution bandwidth | `#ba` | — | On / Off |
 | Video filter | `#vf` | On / Off | On / Off |
 | Trace mode | `#vm` | Live A, Memory B, A−B, Average, Max Hold | Live A, Memory B, A−B, Average, Max Hold |
-| Detection | `#dm` | On / Off | — |
+| Detection | `#dm` | On / Off. Average and Max Hold use the detector. | Optional console query. The manual lists `#dm` in the query summary and specifies no setter. |
 | Hardware marker mode | `#mk` | — | Off, Marker, Delta Marker |
 | Hardware marker frequency | `#mf` | — | 0–3,000 MHz |
 | Delta marker frequency | `#df` | — | −3,000 to +3,000 MHz |
@@ -147,8 +159,8 @@ The HM5014-2 tracking generator follows the analyzer sweep from 0.15 to 1,050 MH
 | Interface | English or Romanian, light or dark |
 | Serial connection | Model, COM port, Auto or manual baud, optional fast Auto link |
 | Live acquisition | Start after connection, request delay of 100 / 250 / 500 / 1,000 / 2,000 ms |
-| PC display | FOCUS trace width, INTENS contrast |
-| Software marker | Click, Peak, move left/right, or clear |
+| PC display | FOCUS trace width, INTENS contrast, Y-axis units, trace color (default green, red, yellow, white, blue or brown) |
+| Software markers | Active-marker button pulse on/off in Settings. The switch, Peak, mouse, arrows and Clear operate on the selected marker. |
 
 ## Troubleshooting
 
@@ -156,9 +168,11 @@ The HM5014-2 tracking generator follows the analyzer sweep from 0.15 to 1,050 MH
 | --- | --- |
 | COM port missing | Check Device Manager, then select **Scan**. |
 | Port busy | Close other serial utilities using the COM port. |
+| Connection lost | A serial I/O error or three consecutive failed status reads closes the session. Reattach the adapter and choose **Reconnect**. If Windows assigned a different port, use **Scan** first. The app verifies the model and reads the new session's settings. |
 | Instrument replies are missing | Check model, baud, and straight-through wiring. On an HM5530 with HO720, check its selected interface. |
 | Settings are visible but cannot be edited | Select **Instrument → Take control**. |
-| Trace fails verification | Retry **Capture**. If the error repeats, select **Instrument → Save trace diagnostic** to record the firmware, baud rate, and rejected response. |
+| Trace fails verification | Live retries automatically and keeps the last verified trace. For a single capture, select **Capture** again. Select **Instrument → Save trace diagnostic** to export the rejected response. |
+| Local control could not be confirmed | The COM port has closed. Check the analyzer's REMOTE indicator and use its LOCAL button if still lit. Disconnect sends `#kl0` once and checks for acknowledgment or local-state readback. |
 | Trace stops in triggered mode | Check single-shot and external trigger settings. |
 
 ## Project structure
@@ -208,7 +222,12 @@ The tests cover serial connection, instrument readback, RF controls, trace handl
 | 1.2.0 | Added a dedicated Average button for the analyzer's averaging mode. |
 | 1.3.0 | Added TEST SIGNAL controls and local FOCUS and INTENS adjustments. |
 | 1.3.1 | Added left and right buttons for moving the software marker one sample at a time. |
-| **1.3.2 · Final** | Added developer attribution, the project link, the release date, GNU GPL v3 licensing, and a matching source archive. |
+| 1.3.2 · 23/11/2026 | Added developer attribution, the project link, the release date, GNU GPL v3 licensing, and a matching source archive. |
+| 1.4.0 · 08/12/2026 | Live recovers after transient read failures. HM5014-2 span changes restart active averaging. Disconnect handles a missing acknowledgment or final readback. The marker shows frequency, power and 50 Ω voltage equivalents on both models. |
+| **1.5.0 · 08/12/2026** | Added independent yellow and red markers with signed bandwidth and selectable level units. Added trace colors, optional marker highlighting, background COM scanning, recovery from lost connections, and HM5014-2 Max Hold detector control. |
+| **1.5.1 · 09/12/2026** | Side-by-side marker cards, a two-position slider, stronger active borders and a boxed bandwidth readout. |
+| **1.5.2 · 09/12/2026** | Click M1 or M2 to select a marker. The selected button pulses. The GitHub button beside the developer credit opens the repository. |
+| 1.5.3 | The bandwidth box shows BW = f2 − f1. The GitHub button matches the footer in both themes. |
 
 ## License
 

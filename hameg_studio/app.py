@@ -6,6 +6,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
+from math import cos, tau
 from pathlib import Path
 from time import monotonic
 from tkinter import filedialog, messagebox, ttk
@@ -15,12 +16,15 @@ from serial.tools import list_ports
 
 from . import APP_NAME, DEVELOPER_NAME, LICENSE_NAME, PROJECT_URL, RELEASE_DATE
 from .demo import DemoAnalyzer
-from .display import SpectrumDisplay
+from .display import MARKER_COLORS, TRACE_PALETTE, SpectrumDisplay, blend_trace_color
 from .i18n import translate
-from .preferences import Preferences, TRACE_FOCUS_LEVELS, TRACE_INTENSITY_LEVELS
+from .preferences import Preferences, TRACE_COLORS, TRACE_FOCUS_LEVELS, TRACE_INTENSITY_LEVELS
 from .profiles import PROFILES
-from .protocol import ProtocolError, SerialAnalyzer, TraceTransferError
-from .spectrum import spectrum_from_trace
+from .protocol import ProtocolError, RemoteReleaseError, SerialAnalyzer, TraceTransferError
+from .spectrum import (
+    DISPLAY_UNITS, RF_INPUT_OHMS, RFLevel, TraceMarkers, frequency_text,
+    spectrum_from_trace,
+)
 from .theme import apply_theme
 
 
@@ -62,7 +66,10 @@ class SpectrumStudio:
         self.trace_error: TraceTransferError | None = None
         self.plot_settings = {}
         self.single_shot_settings = {}
-        self.marker = None
+        self.markers = TraceMarkers()
+        self.next_pulse = 0
+        self.failed_state_reads = 0
+        self.lost_link = False
         self.port_names = []
         self.port = tk.StringVar()
         self.baud = tk.StringVar()
@@ -79,9 +86,10 @@ class SpectrumStudio:
         self.root.minsize(940, 600)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.build()
-        self.scan_ports()
         if start_demo:
             self.toggle_demo()
+        else:
+            self.scan_ports()
         self.root.after(35, self.tick)
 
     def t(self, key, **values):
@@ -174,7 +182,7 @@ class SpectrumStudio:
 
     def build_plot(self, card):
         toolbar = ttk.Frame(card)
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 11))
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.label(toolbar, self.t("spectrum"), size=17, bold=True).pack(side="left")
         self.live_status = self.label(toolbar, color="muted", size=9)
         self.live_status.pack(side="left", padx=12)
@@ -185,7 +193,7 @@ class SpectrumStudio:
         self.average_button = self.button(toolbar, "average", self.toggle_average)
         self.average_button.pack(side="right", padx=(0, 6))
         meters = ttk.Frame(card)
-        meters.grid(row=1, column=0, sticky="ew", pady=(0, 9))
+        meters.grid(row=1, column=0, sticky="ew", pady=(0, 5))
         for index, key in enumerate(("cf", "sp", "bw", "rl", "at")):
             meters.columnconfigure(index, weight=1, uniform="meter")
             meter = ttk.Frame(meters, style="Card.TFrame", padding=(8, 5))
@@ -194,14 +202,33 @@ class SpectrumStudio:
             value = self.label(meter, "—", size=10, bold=True, anchor="w")
             value.pack(fill="x")
             self.plot_readouts[key] = value
-        self.plot = SpectrumDisplay(card, self.colors, self.t, self.marker_changed)
-        self.plot.marker = self.marker
+        self.bandwidth_label = self.label(meters, color="accent", size=11, bold=True, padx=9, pady=2,
+                                          highlightthickness=1, highlightbackground=self.colors["accent"])
+        self.bandwidth_label.grid(row=1, column=0, columnspan=5, sticky="w", pady=(3, 0))
+        self.plot = SpectrumDisplay(card, self.colors, self.t, self.markers, self.marker_changed)
+        self.plot.axis_unit = self.preferences.axis_unit
+        color = self.preferences.trace_color
+        if color != "default":
+            light = self.preferences.theme == "light"
+            self.plot.stroke = TRACE_PALETTE[color][int(light)]
+            self.plot.fill = blend_trace_color(self.plot.stroke, self.colors["screen"], 16)
+            self.plot.outline_white = light and color == "white"
         self.plot.grid(row=2, column=0, sticky="nsew")
         tools = ttk.Frame(card)
         tools.grid(row=3, column=0, sticky="ew", pady=(9, 0))
-        self.marker_status = self.label(tools, color="muted", size=9, anchor="w")
-        self.marker_status.pack(side="left", fill="x", expand=True)
-        self.clear_button = self.button(tools, "clear", lambda: self.plot.select_marker(None),
+        self.label(tools, self.t("axis_unit"), color="muted", size=9).pack(side="left")
+        self.unit_box = ttk.Combobox(tools, values=DISPLAY_UNITS, width=7, state="readonly")
+        self.unit_box.set(self.preferences.axis_unit)
+        self.unit_box.pack(side="left", padx=(4, 8))
+        self.unit_box.bind("<<ComboboxSelected>>", self.change_axis_unit)
+        self.marker_buttons = []
+        for slot in range(2):
+            button = tk.Button(tools, text=f"M{slot + 1}", width=3, takefocus=True,
+                               font=("Segoe UI Semibold", 10), borderwidth=1,
+                               command=partial(self.switch_marker, slot))
+            button.pack(side="left", padx=(0, 3))
+            self.marker_buttons.append(button)
+        self.clear_button = self.button(tools, "clear_selected", lambda: self.plot.select_marker(None),
                                         style="Compact.TButton")
         self.clear_button.pack(side="right")
         self.marker_right_button = ttk.Button(tools, text="→", width=3, style="Compact.TButton",
@@ -212,6 +239,42 @@ class SpectrumStudio:
         self.marker_left_button.pack(side="right", padx=(0, 4))
         self.peak_button = self.button(tools, "peak", self.plot.peak, style="Compact.TButton")
         self.peak_button.pack(side="right", padx=(0, 6))
+        self.marker_cards = []
+        cards = ttk.Frame(card)
+        cards.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        cards.columnconfigure((0, 1), weight=1, uniform="marker")
+        for number, color_key in enumerate(MARKER_COLORS, start=1):
+            box = tk.Frame(cards, bg=self.colors["screen"], padx=7, pady=2,
+                           highlightthickness=3, highlightbackground=self.colors[color_key])
+            box.grid(row=0, column=number-1, sticky="nsew", padx=(0, 3) if number == 1 else (3, 0))
+            status = tk.Label(box, anchor="w", justify="left", bg=self.colors["screen"], fg=self.colors["marker_text"],
+                              font=("Segoe UI Semibold", 11))
+            status.pack(fill="x")
+            units = tk.Label(box, anchor="w", justify="left", bg=self.colors["screen"], fg=self.colors["readout"],
+                             font=("Segoe UI", 9))
+            units.pack(fill="x")
+            def fit_card(event, labels=(status, units)):
+                width = max(80, event.width - 24)
+                for label in labels:
+                    if int(label.cget("wraplength")) != width:
+                        label.configure(wraplength=width)
+            box.bind("<Configure>", fit_card)
+            self.marker_cards.append((box, status, units))
+
+    def switch_marker(self, value):
+        selected = int(value)
+        if selected == self.markers.active or not self.spectrum:
+            return
+        self.markers.active = selected
+        self.plot.draw()
+        self.marker_changed()
+
+    def change_axis_unit(self, _event=None):
+        self.preferences.axis_unit = self.unit_box.get()
+        self.plot.axis_unit = self.preferences.axis_unit
+        self.plot.draw()
+        self.marker_changed()
+        self.save_preferences()
 
     def build_generator(self, rail):
         card = ttk.Frame(rail, style="Card.TFrame", padding=12)
@@ -372,9 +435,19 @@ class SpectrumStudio:
         details.pack(side="right")
         self.footer_info = self.label(details, color="muted", surface=True, size=9)
         self.footer_info.pack(anchor="e")
-        self.developer_credit = self.label(details, self.t("developer_credit", name=DEVELOPER_NAME),
+        credit_row = ttk.Frame(details, style="Surface.TFrame")
+        credit_row.pack(anchor="e")
+        self.developer_credit = self.label(credit_row, self.t("developer_credit", name=DEVELOPER_NAME),
                                            color="muted", surface=True, size=9)
-        self.developer_credit.pack(anchor="e")
+        self.developer_credit.pack(side="left")
+        base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+        icon = "github-light-mark.png" if self.preferences.theme == "dark" else "github.png"
+        self.github_icon = tk.PhotoImage(file=str(base / "doc" / "readme" / icon))
+        self.github_button = tk.Button(credit_row, text="GitHub", image=self.github_icon, padx=1, pady=1,
+                                       bg=self.colors["background"], activebackground=self.colors["background"],
+                                       highlightbackground=self.colors["background"], relief="flat", borderwidth=0,
+                                       cursor="hand2", command=partial(self.open_project_page, self.root))
+        self.github_button.pack(side="left", padx=(6, 0))
         self.footer_message = self.label(footer, color="muted", surface=True, size=9, anchor="w",
                                          justify="left")
         self.footer_message.pack(side="left", fill="x", expand=True, padx=(0, 12))
@@ -406,11 +479,12 @@ class SpectrumStudio:
         self.save_preferences()
 
     def scan_ports(self):
-        try:
-            self.port_names = [info.device for info in sorted(list_ports.comports())]
-        except OSError as error:
-            self.report_error(error)
-            return
+        # Windows can take a while to enumerate an unplugged USB adapter.
+        self.submit("scanning", lambda: [info.device for info in sorted(list_ports.comports())],
+                    self.ports_received)
+
+    def ports_received(self, names):
+        self.port_names = names
         self.update_port_choices()
         if self.analyzer is None:
             self.set_message("ready" if self.port_names else "no_port_hint")
@@ -442,6 +516,7 @@ class SpectrumStudio:
 
     def select_model(self, model, restart_demo=False):
         self.profile = PROFILES[model]
+        self.lost_link = False
         self.preferences.model = model
         self.port.set("")
         self.baud.set("")
@@ -489,6 +564,7 @@ class SpectrumStudio:
 
     def connected(self, analyzer, state, demo=False):
         self.analyzer, self.demo = analyzer, demo
+        self.lost_link = False
         self.trace_error = None
         self.instrument = state
         self.unreadable_values = {}
@@ -496,6 +572,7 @@ class SpectrumStudio:
         self.live = self.preferences.live_on_connect or demo
         self.next_capture = 0
         self.next_state = monotonic() + 3
+        self.failed_state_reads = 0
         self.set_message("demo_status" if demo else "online")
         self.sync_view(force=True)
 
@@ -506,10 +583,13 @@ class SpectrumStudio:
 
         def done(error):
             self.clear_connection()
-            if after:
+            if after and not self.closing:
                 after()
-            if reason or error:
-                self.report_error(reason or error)
+            if reason:
+                self.lost_link = True
+                self.set_message("link_dropped", True, detail=str(reason))
+            elif error:
+                self.report_error(error)
 
         def disconnect_analyzer():
             try:
@@ -524,8 +604,9 @@ class SpectrumStudio:
         self.analyzer, self.demo, self.live = None, False, False
         self.instrument, self.unreadable_values = {}, {}
         self.single_shot_settings = {}
-        self.spectrum, self.plot_settings, self.marker = None, {}, None
-        self.plot.marker = None
+        self.spectrum, self.plot_settings = None, {}
+        self.markers.positions[:] = [None, None]
+        self.markers.active = 0
         self.set_message("offline")
         self.sync_view(force=True)
 
@@ -549,6 +630,15 @@ class SpectrumStudio:
         self.future = self.executor.submit(job[1])
 
     def tick(self):
+        try:
+            self.poll_jobs()
+        finally:
+            # A failing result handler must not stop Tk from polling future
+            # commands, including a queued disconnect or application close.
+            if not self.closing or self.future is not None:
+                self.root.after(35, self.tick)
+
+    def poll_jobs(self):
         if self.future is not None and self.future.done():
             job = self.current_job
             future, self.future, self.current_job = self.future, None, None
@@ -557,13 +647,25 @@ class SpectrumStudio:
             except Exception as error:
                 if not self.closing:
                     self.report_error(error)
-                    if job[0] in {"stream", "state", "read-settings"}:
+                    if job[0] == "stream" and isinstance(error, TraceTransferError):
+                        # Preserve the last verified trace and the user's Live/Pause choice.
+                        self.next_capture = monotonic() + max(1, self.preferences.stream_interval_ms / 1000)
+                        if self.live:
+                            self.set_message("trace_retry", True, command=error.command,
+                                             count=len(error.response))
+                    elif job[0] == "stream":
                         self.live = False
                     if job[0] in {"state", "read-settings"}:
+                        self.failed_state_reads += 1
                         self.instrument = {}
+                        self.next_state = monotonic() + 3
+                        if self.live and isinstance(error, ProtocolError):
+                            self.set_message("state_retry", True)
                         if self.pending_job and self.pending_job[0] != "disconnecting":
                             self.pending_job = None
-                    if isinstance(error, (SerialException, OSError)) and self.analyzer is not None:
+                    port_failed = isinstance(error, (SerialException, OSError)) or self.failed_state_reads >= 3
+                    releasing = self.pending_job is not None and self.pending_job[0] == "disconnecting"
+                    if port_failed and self.analyzer is not None and not releasing:
                         self.pending_job = None
                         self.disconnect(reason=error)
             else:
@@ -585,10 +687,13 @@ class SpectrumStudio:
                     self.start_job(("state", self.analyzer.read_state, self.state_received))
                 elif self.live and self.instrument.get("kl") == 1 and now >= self.next_capture:
                     self.capture("stream")
-        self.root.after(35, self.tick)
+        if self.spectrum and self.preferences.pulse_marker and monotonic() >= self.next_pulse:
+            self.update_marker_buttons()
 
     def report_error(self, error):
-        if isinstance(error, TraceTransferError):
+        if isinstance(error, RemoteReleaseError):
+            self.set_message("remote_release_failed", True)
+        elif isinstance(error, TraceTransferError):
             self.trace_error = error
             self.set_message("trace_transfer_error", True, command=error.command, count=len(error.response))
         else:
@@ -611,6 +716,7 @@ class SpectrumStudio:
                 self.set_message("diagnostic_saved")
 
     def state_received(self, state):
+        self.failed_state_reads = 0
         self.instrument = state
         self.next_state = monotonic() + 3
         self.sync_view()
@@ -641,13 +747,15 @@ class SpectrumStudio:
         self.spectrum = spectrum_from_trace(trace, state)
         self.plot_settings = state
         self.next_capture = monotonic() + self.preferences.stream_interval_ms / 1000
-        if self.message[0] == "trace_transfer_error":
+        if self.message[0] in {"trace_transfer_error", "trace_retry", "state_retry"}:
             self.set_message("trace_restored")
         self.sync_view()
 
     def toggle_live(self):
         self.live = not self.live
         self.next_capture = 0
+        if not self.live and self.message[0] in {"trace_retry", "state_retry"}:
+            self.set_message("paused")
         self.sync_view()
 
     def average_active(self) -> bool:
@@ -702,10 +810,10 @@ class SpectrumStudio:
             try:
                 if require_tracking_off and self.profile.parse_reply("tg", analyzer.execute("#tg")) != 0:
                     return None, {"tg": 1}, None
-                averaging_on = key == "vm" and value == 3
-                averaging_off = key == "vm" and value == 0 and self.instrument.get("vm") == 3
-                actual = (analyzer.set_average(averaging_on) if averaging_on or averaging_off
-                          else analyzer.set_value(key, value))
+                if key == "vm":
+                    actual = analyzer.set_trace_mode(int(value))
+                else:
+                    actual = analyzer.set_value(key, value)
             except ProtocolError as error:
                 return None, None, error
             try:
@@ -721,7 +829,8 @@ class SpectrumStudio:
                 return
             if actual is None:
                 self.instrument.pop(key, None)
-                self.live = False
+                if key not in {"sp", "vm"}:
+                    self.live = False
                 self.next_state = 0
                 self.report_error(read_error)
                 return
@@ -736,7 +845,7 @@ class SpectrumStudio:
                 self.single_shot_settings = {}
                 if value == 1:
                     self.live = False
-            if key == "vm":
+            if key in {"vm", "sp"}:
                 self.next_capture = 0
             if read_error is None:
                 self.state_received(state)
@@ -746,7 +855,8 @@ class SpectrumStudio:
                 else:
                     self.set_message("updated", field=self.t(label))
             else:
-                self.live = False
+                if key not in {"sp", "vm"}:
+                    self.live = False
                 self.next_state = 0
                 self.instrument = {key: actual} if self.profile.settings[key].readable else {}
                 self.report_error(read_error)
@@ -782,7 +892,8 @@ class SpectrumStudio:
                 key = normalized_command[1:3]
                 if isinstance(error, ProtocolError) and len(normalized_command) > 3:
                     self.instrument.pop(key, None)
-                    self.live = False
+                    if key not in {"sp", "vm"}:
+                        self.live = False
                     self.next_state = 0
                     if normalized_command == "#ss1":
                         self.single_shot_settings = {}
@@ -810,7 +921,8 @@ class SpectrumStudio:
                 self.state_received(state)
                 self.set_message("acknowledged", detail=response if response != "RD" else "")
             else:
-                self.live = False
+                if normalized_command[1:3] not in {"sp", "vm"}:
+                    self.live = False
                 self.next_state = 0
                 self.instrument = {}
                 self.report_error(error)
@@ -842,7 +954,8 @@ class SpectrumStudio:
             status = self.current_job[0]
         self.status_label.configure(text=self.t(status))
         self.status_dot.configure(fg=self.colors["accent" if online else "dim"])
-        self.connect_button.configure(text=self.t("disconnect" if online else "connect"),
+        connect_label = "reconnect" if self.lost_link else "connect"
+        self.connect_button.configure(text=self.t("disconnect" if online else connect_label),
                                       state="normal" if not busy and not self.demo and
                                       (online or self.port_names) else "disabled")
         self.demo_button.configure(text=self.t("end_demo" if self.demo else "demo"),
@@ -856,7 +969,8 @@ class SpectrumStudio:
         averaging = self.average_active()
         self.average_button.configure(text=self.t("average_on" if averaging else "average"),
                                       style="Primary.TButton" if averaging else "TButton")
-        self.live_button.configure(text=self.t("pause" if self.live else "resume"))
+        self.live_button.configure(text=self.t("pause" if self.live else "resume"),
+                                   state="normal" if online and not busy and (locked or self.live) else "disabled")
         self.live_status.configure(text=self.t("live" if self.live and locked else "paused") if online else "")
         for button in (self.sync_button, self.control_button, self.console_button):
             button.configure(state="normal" if online and not busy else "disabled")
@@ -918,24 +1032,71 @@ class SpectrumStudio:
         self.footer_info.configure(text="  ·  ".join(info))
 
     def marker_changed(self):
-        self.marker = self.plot.marker
-        has_marker = self.spectrum is not None and self.marker is not None
-        self.clear_button.configure(state="normal" if has_marker else "disabled")
-        self.marker_left_button.configure(state="normal" if has_marker and self.marker > 0 else "disabled")
-        can_move_right = has_marker and self.marker < len(self.spectrum.samples) - 1
+        spectrum = self.spectrum
+        active = self.markers.active
+        position = self.markers.positions[active]
+        placed = spectrum is not None and position is not None
+        self.clear_button.configure(state="normal" if placed else "disabled")
+        self.marker_left_button.configure(state="normal" if placed and position > 0 else "disabled")
+        can_move_right = placed and position < len(spectrum.samples) - 1
         self.marker_right_button.configure(state="normal" if can_move_right else "disabled")
-        if self.spectrum is None:
-            text = ""
-        elif self.marker is None:
-            text = self.t("marker_help")
+        bandwidth = self.markers.bandwidth(spectrum) if spectrum else None
+        value = "—" if bandwidth is None else frequency_text(bandwidth)
+        self.bandwidth_label.configure(text=f"BW = f2 − f1 = {value}")
+        for slot, (box, status, units) in enumerate(self.marker_cards):
+            index = self.markers.positions[slot]
+            if spectrum is None or (slot == 1 and active != slot and index is None):
+                box.grid_remove()
+                continue
+            box.grid()
+            frequency, level, equivalents = self.marker_reading(spectrum, index)
+            if spectrum.uncalibrated and index is not None:
+                equivalents += f"  ·  {self.t('uncalibrated')}"
+            number = slot + 1
+            status.configure(text=f"f{number} = {frequency}\nP{number} = {level}")
+            units.configure(text=equivalents)
+        self.update_marker_buttons()
+
+    def marker_reading(self, spectrum, index):
+        unit = self.preferences.axis_unit
+        if index is None:
+            return "—", f"— {unit}", self.t("marker_help")
+        mhz = spectrum.frequency(index)
+        if mhz is None:
+            # Zero span has one tuned frequency and a time-position axis.
+            position = f"{100 * index / (len(spectrum.samples) - 1):.1f}%"
+            tuned = spectrum.span_mhz == 0 and spectrum.center_mhz is not None
+            frequency = f"CF {frequency_text(spectrum.center_mhz)}" if tuned else "—"
+            frequency += f" ({position})"
         else:
-            frequency = self.spectrum.frequency(self.marker)
-            level = self.spectrum.level(self.marker)
-            position = (f"{frequency:.3f} MHz" if frequency is not None else
-                        f"{100 * self.marker / (len(self.spectrum.samples) - 1):.1f}%")
-            amplitude = f"  ·  {level:+.1f} dBm" if level is not None else ""
-            text = f"M1  {position}{amplitude}"
-        self.marker_status.configure(text=text)
+            frequency = frequency_text(mhz)
+
+        dbm = spectrum.level(index)
+        if dbm is None:
+            return frequency, f"— {unit}", self.t("absolute_unavailable")
+        rf = RFLevel.from_dbm(dbm)
+        readings = {"dBm": f"{dbm:+.1f}", "mW": f"{rf.milliwatts:.3g}",
+                    "mV RMS": f"{rf.millivolts_rms:.3g}", "dBµV": f"{rf.db_microvolts:.1f}"}
+        equivalents = [f"{value} {name}" for name, value in readings.items() if name != unit]
+        equivalents.append(f"{RF_INPUT_OHMS} Ω")
+        return frequency, f"{readings[unit]} {unit}", "  ·  ".join(equivalents)
+
+    def update_marker_buttons(self):
+        # Animate only the selected button so the canvas and readings stay steady.
+        now = monotonic()
+        self.next_pulse = now + 0.10
+        intensity = 50 * (1 - cos(tau * (now % 1.6) / 1.6))
+        for slot, button in enumerate(self.marker_buttons):
+            selected = slot == self.markers.active and self.spectrum is not None
+            key = MARKER_COLORS[slot]
+            background = self.colors[key] if selected else self.colors["panel"]
+            if selected and self.preferences.pulse_marker:
+                base = ("#bc8830", "#ffb5ad")[slot]
+                background = blend_trace_color(self.colors[key + "_bright"], base, intensity)
+            foreground = "#121212" if selected else self.colors["text"]
+            button.configure(bg=background, fg=foreground, activebackground=background,
+                             activeforeground=foreground, relief="sunken" if selected else "raised",
+                             state="normal" if self.spectrum else "disabled")
 
     def open_dialog(self, title):
         if self.dialog is not None and self.dialog.winfo_exists():
@@ -974,17 +1135,25 @@ class SpectrumStudio:
         interval.set(f"{self.preferences.stream_interval_ms} ms")
         interval.grid(row=4, column=1, sticky="e", pady=4)
 
-        ttk.Separator(frame).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(12, 10))
+        pulse = tk.BooleanVar(value=self.preferences.pulse_marker)
+        ttk.Checkbutton(frame, text=self.t("pulse_marker"), variable=pulse).grid(
+            row=5, column=0, columnspan=2, sticky="w")
+        self.label(frame, self.t("trace_color"), color="muted").grid(row=6, column=0, sticky="w")
+        trace_color = ttk.Combobox(frame, values=[self.t("color_" + key) for key in TRACE_COLORS],
+                                   state="readonly", width=14)
+        trace_color.current(TRACE_COLORS.index(self.preferences.trace_color))
+        trace_color.grid(row=6, column=1, sticky="e", pady=4)
+        ttk.Separator(frame).grid(row=7, column=0, columnspan=2, sticky="ew", pady=(12, 10))
         self.label(frame, self.t("developer_credit", name=DEVELOPER_NAME), bold=True).grid(
-            row=6, column=0, columnspan=2, sticky="w")
+            row=8, column=0, columnspan=2, sticky="w")
         self.label(frame, self.t("release_date", date=RELEASE_DATE), color="muted").grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=(3, 0))
+            row=9, column=0, columnspan=2, sticky="w", pady=(3, 0))
         self.label(frame, self.t("license_notice"), color="muted", size=9, wraplength=365,
-                   justify="left").grid(row=8, column=0, columnspan=2, sticky="w", pady=(3, 0))
+                   justify="left").grid(row=10, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         dialog = self.dialog
         links = ttk.Frame(frame)
-        links.grid(row=9, column=0, columnspan=2, sticky="w", pady=(9, 0))
+        links.grid(row=11, column=0, columnspan=2, sticky="w", pady=(9, 0))
         ttk.Button(links, text=LICENSE_NAME, command=partial(self.show_license, dialog),
                    style="Compact.TButton").pack(side="left", padx=(0, 7))
         ttk.Button(links, text="GitHub · HM50XX-Monitor-App", command=partial(self.open_project_page, dialog),
@@ -994,6 +1163,8 @@ class SpectrumStudio:
             self.preferences.language = ("en", "ro")[language.current()]
             self.preferences.live_on_connect = live.get()
             self.preferences.fast_link = fast.get()
+            self.preferences.pulse_marker = pulse.get()
+            self.preferences.trace_color = TRACE_COLORS[trace_color.current()]
             self.preferences.stream_interval_ms = int(interval.get().split()[0])
             self.dialog.destroy()
             self.build()
@@ -1001,7 +1172,7 @@ class SpectrumStudio:
             self.save_preferences()
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=10, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        buttons.grid(row=12, column=0, columnspan=2, sticky="e", pady=(12, 0))
         self.button(buttons, "cancel", self.dialog.destroy).pack(side="left", padx=(0, 7))
         self.button(buttons, "save", save, style="Primary.TButton").pack(side="left")
 
@@ -1091,7 +1262,6 @@ class SpectrumStudio:
         if self.analyzer is not None:
             analyzer, self.analyzer = self.analyzer, None
             self.start_job(("disconnecting", analyzer.close, lambda _result: None))
-            self.root.after(35, self.tick)
             return
         self.executor.shutdown(wait=False)
         self.root.destroy()

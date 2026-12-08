@@ -17,6 +17,7 @@ PROJECT_FILES = (
     "requirements.txt",
 )
 SOURCE_PATTERNS = (
+    "doc/readme/*.png",
     "hameg_studio/*.py",
     "packaging/*.py",
     "packaging/licenses/*.txt",

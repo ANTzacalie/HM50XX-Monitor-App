@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.3.2"
+  #define AppVersion "1.5.3"
 #endif
 #define AppName "HM50xx Spectral Monitor"
 #define AppFolder "HM50xx-Spectral-Monitor"
@@ -7,7 +7,7 @@
 #define AppIdentifier "{43FCA985-F10E-45C1-A821-E6AC026A5E99}"
 #define DeveloperName "Mihalcea Catalin Antonio"
 #define ProjectURL "https://github.com/ANTzacalie/HM50XX-Monitor-App"
-#define ReleaseDate "23/11/2026"
+#define ReleaseDate "09/12/2026"
 #define LegacyName "HAMEG Spectrum Studio"
 #define LegacyExecutableName "HAMEG-Spectrum-Studio.exe"
 

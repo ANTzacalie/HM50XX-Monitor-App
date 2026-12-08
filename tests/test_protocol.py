@@ -5,7 +5,8 @@ from itertools import count
 from unittest.mock import patch
 
 from hameg_studio.protocol import (
-    ModelMismatch, ProtocolError, ProtocolTimeout, SerialAnalyzer, Trace, TraceTransferError, parse_trace,
+    ModelMismatch, ProtocolError, ProtocolTimeout, RemoteReleaseError, SerialAnalyzer, Trace,
+    TraceTransferError, parse_trace,
 )
 from hameg_studio.profiles import PROFILES
 
@@ -196,6 +197,48 @@ class SimulatedPort:
 
 
 class SerialAnalyzerTests(unittest.TestCase):
+    def test_manual_command_inventory_on_both_serial_profiles(self):
+        # Keep this wire inventory independent of Profile.settings: dropping
+        # a command from a profile should break the corresponding test.
+        common = ("#cf0500.000", "#sp200", "#rl-10.0", "#at20", "#db10", "#bw120", "#vf1",
+                  "#vm0", "#vm1", "#vm2", "#vm3", "#vm4", "#tg1", "#tg0", "#tl-08.0")
+        model_commands = {
+            "HM5014-2": ("#dm1", "#dm0", "#sv0", "#rc0"),
+            "HM5530": ("#sr0400.000", "#st0600.000", "#ra1", "#ba1", "#mk2", "#mf0500.000",
+                       "#df-0001.000", "#et1", "#et0", "#du1", "#du2", "#du0"),
+        }
+        for model, extra in model_commands.items():
+            connection = SimulatedPort(model)
+            session = self.connect(connection)
+            for command in (*common, *extra, "#sa", "#es1", "#es0"):
+                with self.subTest(model=model, command=command):
+                    self.assertEqual(session.execute(command), "RD")
+                    setting = session.profile.settings.get(command[1:3])
+                    if setting and setting.readable:
+                        self.assertTrue(session.execute(command[:3]).startswith(command[1:3].upper()))
+            self.assertEqual(session.execute("#hm"), model)
+            self.assertEqual(session.execute("#vn"), "1.23")
+            self.assertTrue(session.execute("#uc").startswith("UC"))
+            self.assertTrue(session.execute("#dm").startswith("DM"))
+            if model == "HM5530":
+                with patch.object(connection, "reply_to", return_value=b"DL-007.0\r"):
+                    self.assertEqual(session.execute("#lv"), "DL-007.0")
+            self.assertIsInstance(session.execute("#bm1"), Trace)
+            with patch("hameg_studio.protocol.time.sleep"):
+                self.assertEqual(session.execute("#br115200"), "BR115200")
+            self.assertEqual(session.execute("#kl0"), "RD")
+            self.assertEqual(session.execute("#kl1"), "RD")
+
+    def test_max_hold_tracks_and_restores_detector_across_span_change(self):
+        connection = SimulatedPort("HM5014-2")
+        session = self.connect(connection)
+        self.assertEqual(session.set_trace_mode(4), 4)
+        self.assertEqual(connection.settings["dm"], "1")
+        self.assertEqual(session.set_value("sp", 5), 5)
+        self.assertEqual((connection.settings["vm"], connection.settings["dm"]), ("4", "1"))
+        self.assertEqual(session.set_trace_mode(1), 1)
+        self.assertEqual(connection.settings["dm"], "0")
+
     def connect(self, connection, *, model=None, fast=False):
         profile = PROFILES[model or connection.model]
         with patch("hameg_studio.protocol.serial.Serial", return_value=connection) as open_port:
@@ -245,7 +288,7 @@ class SerialAnalyzerTests(unittest.TestCase):
         session = self.connect(connection)
 
         self.assertEqual(session.set_average(True), 3)
-        self.assertEqual(connection.writes[-5:], [b"#dm\r", b"#dm1\r", b"#dm\r", b"#vm3\r", b"#vm\r"])
+        self.assertEqual(connection.writes[-6:], [b"#dm\r", b"#dm1\r", b"#dm\r", b"#vm3\r", b"#vm\r", b"#dm\r"])
         self.assertEqual(session.set_average(True), 3)
         self.assertEqual(connection.writes.count(b"#dm1\r"), 1)
         self.assertEqual(session.set_average(False), 0)
@@ -262,6 +305,49 @@ class SerialAnalyzerTests(unittest.TestCase):
         session = self.connect(connection)
         self.assertEqual(session.set_average(True), 0)
         self.assertEqual(connection.settings["dm"], "0")
+
+    def test_hm5014_checks_detection_after_selecting_the_average_buffer(self):
+        class ModeStopsDetection(SimulatedPort):
+            def reply_to(self, command):
+                if command == "#vm3":
+                    self.settings["dm"] = "0"
+                return super().reply_to(command)
+
+        connection = ModeStopsDetection("HM5014-2")
+        session = self.connect(connection)
+        self.assertEqual(session.set_average(True), 3)
+        self.assertEqual(connection.settings["dm"], "1")
+
+    def test_hm5014_retunes_every_span_before_starting_a_fresh_average(self):
+        class LockedSpanPort(SimulatedPort):
+            def reply_to(self, command):
+                if command.startswith("#sp") and len(command) > 3 and self.settings["dm"] == "1":
+                    return b"RD\r"  # Instrument keeps the old tuning while detection runs.
+                return super().reply_to(command)
+
+        connection = LockedSpanPort("HM5014-2")
+        session = self.connect(connection)
+        session.set_average(True)
+        for span in session.profile.settings["sp"].options:
+            with self.subTest(span=span):
+                self.assertEqual(session.execute(f"#sp{span}"), "RD")
+                self.assertEqual(connection.settings["sp"], str(span))
+                self.assertEqual((connection.settings["vm"], connection.settings["dm"]), ("3", "1"))
+                self.assertEqual(session.capture().samples, tuple(SAMPLES))
+        before = len(connection.writes)
+        session.set_value("sp", span)
+        self.assertEqual(connection.writes[before:], [b"#vm\r", b"#sp\r"])
+
+    def test_failed_span_change_restores_average_without_replaying_span(self):
+        connection = SimulatedPort("HM5014-2")
+        session = self.connect(connection)
+        session.set_average(True)
+        connection.ignored_queries.add("#sp5")
+        with patch("hameg_studio.protocol.time.monotonic", side_effect=count(step=0.01)):
+            with self.assertRaises(ProtocolTimeout):
+                session.set_value("sp", 5)
+        self.assertEqual(connection.writes.count(b"#sp5\r"), 1)
+        self.assertEqual((connection.settings["vm"], connection.settings["dm"]), ("3", "1"))
 
     def test_hm5530_average_only_switches_and_reads_back_the_view(self):
         connection = SimulatedPort("HM5530")
@@ -282,9 +368,37 @@ class SerialAnalyzerTests(unittest.TestCase):
         session = self.connect(connection)
         connection.ignore_remote_off = True
         with patch("hameg_studio.protocol.time.monotonic", side_effect=count(step=0.1)):
-            with self.assertRaises(ProtocolTimeout):
+            with self.assertRaisesRegex(RemoteReleaseError, "still reports remote"):
                 session.close()
         self.assertFalse(connection.is_open)
+
+    def test_disconnect_accepts_ack_or_local_readback_and_closes_once(self):
+        class ReleasePort(SimulatedPort):
+            def reply_to(self, command):
+                if command == "#kl0":
+                    self.settings["kl"] = "0"
+                    return acknowledgment
+                if command == "#kl" and self.settings["kl"] == "0":
+                    return readback
+                return super().reply_to(command)
+
+        for model in PROFILES:
+            for acknowledgment, readback in (
+                (b"RD\r", b""), (b"", b"KL0\r"), (b"RD", b""), (b"", b"KL 0"),
+                (b"KL0\r", b""), (b"", b""), (b"RD\r", b"KL1\r"), (b"RD?", b"KL10"),
+            ):
+                with self.subTest(model=model, ack=acknowledgment, readback=readback):
+                    connection = ReleasePort(model)
+                    session = self.connect(connection)
+                    with patch("hameg_studio.protocol.time.monotonic", side_effect=count(step=0.01)):
+                        if readback in (b"KL1\r", b"KL10") or not (acknowledgment or readback):
+                            with self.assertRaises(RemoteReleaseError):
+                                session.close()
+                        else:
+                            session.close()
+                    session.close()
+                    self.assertFalse(connection.is_open)
+                    self.assertEqual(connection.writes.count(b"#kl0\r"), 1)
 
     def test_rejects_remote_lock_acknowledgment_with_local_readback(self):
         connection = SimulatedPort("HM5530")
@@ -361,6 +475,23 @@ class SerialAnalyzerTests(unittest.TestCase):
                 session = self.connect(connection)
                 self.assertEqual(session.capture(), Trace(tuple(samples), 500))
                 self.assertEqual(connection.writes.count(b"#bm1\r"), 1)
+
+    def test_trace_tail_can_arrive_after_a_serial_read_timeout(self):
+        class DelayedTailPort(SimulatedPort):
+            def read(self, size):
+                if self.pending and len(self.pending) <= 5 and not self.tail_delayed:
+                    self.tail_delayed = True
+                    return b""
+                return super().read(size)
+
+        for model in PROFILES:
+            connection = DelayedTailPort(model)
+            connection.tail_delayed = True
+            session = self.connect(connection)
+            connection.trace_reply = b"RD\r" + trace_frame()
+            connection.tail_delayed = False
+            self.assertEqual(session.capture().samples, tuple(SAMPLES))
+            self.assertTrue(connection.tail_delayed)
 
     def test_hm5014_still_rejects_bad_checksum_or_missing_center_in_recovery(self):
         frame = trace_frame()

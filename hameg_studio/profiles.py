@@ -108,6 +108,8 @@ class Profile:
         number = Decimal(parameter)
         if key in {"rl", "tl"} or prefix == "ML":
             number -= self.level_offset(level_unit)
+        if key == "rl" and not setting.minimum <= number <= setting.maximum:
+            raise ValueError(f"Reference level outside the instrument range: {reply!r}.")
         if setting.options and number not in setting.options:
             raise ValueError(f"Unexpected {key.upper()} response: {reply!r}.")
         if setting.decimals:

@@ -9,7 +9,8 @@ PALETTES = {
         "accent": "#82e5ba", "accent_hover": "#a7f3d2", "accent_text": "#0a2b20",
         "warning": "#ffc884", "screen": "#091713", "grid": "#203c30",
         "cross": "#385849", "readout": "#9bc3b0", "trace": "#95f6b0",
-        "trace_fill": "#123424", "marker": "#fbd490",
+        "trace_fill": "#123424", "marker": "#e0b547", "marker_bright": "#fff29b",
+        "marker_red": "#ff2929", "marker_red_bright": "#ff4740", "marker_text": "#fbd490",
     },
     "light": {
         "background": "#edf1f5", "panel": "#ffffff", "field": "#f3f6f8",
@@ -18,7 +19,8 @@ PALETTES = {
         "accent": "#137353", "accent_hover": "#0d5d42", "accent_text": "#ffffff",
         "warning": "#924a0d", "screen": "#f4faf6", "grid": "#d3e4d9",
         "cross": "#91b3a0", "readout": "#47695b", "trace": "#006743",
-        "trace_fill": "#dceee3", "marker": "#8a4b0f",
+        "trace_fill": "#dceee3", "marker": "#9a7413", "marker_bright": "#e7ae13",
+        "marker_red": "#c70000", "marker_red_bright": "#ff2424", "marker_text": "#8a4b0f",
     },
 }
 
@@ -47,6 +49,8 @@ def apply_theme(root, theme: str) -> dict[str, str]:
                                              ("active", colors["accent_hover"])],
               foreground=[("disabled", colors["dim"])])
     style.configure("Compact.TButton", padding=(8, 4), font=("Segoe UI", 9))
+    for key in ("marker", "marker_red"):
+        style.configure(f"{key}.Compact.TButton", foreground=colors[key])
     style.configure("TEntry", padding=(7, 5), fieldbackground=colors["field"],
                     insertcolor=colors["text"], selectbackground=colors["accent"],
                     selectforeground=colors["accent_text"])

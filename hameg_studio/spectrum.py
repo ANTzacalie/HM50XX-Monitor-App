@@ -1,10 +1,63 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import log10, sqrt
 
 
 TOP_COUNT = 229
 COUNTS_PER_DIVISION = 25
 VERTICAL_DIVISIONS = 8
 HORIZONTAL_DIVISIONS = 10
+RF_INPUT_OHMS = 50
+DISPLAY_UNITS = ("dBm", "mW", "mV RMS", "dBµV")
+
+
+@dataclass
+class TraceMarkers:
+    """Positions on the displayed sweep, shared by the canvas and readout cards."""
+
+    positions: list[int | None] = field(default_factory=lambda: [None, None])
+    active: int = 0
+
+    def bandwidth(self, spectrum: "Spectrum") -> float | None:
+        low, high = self.positions
+        if low is None or high is None or spectrum.frequency(low) is None:
+            return None
+        # A reversed pair stays negative so the operator can spot crossed edges.
+        return spectrum.span_mhz * (high - low) / (len(spectrum.samples) - 1)
+
+
+def frequency_text(mhz: float) -> str:
+    # One sample can be less than 1 kHz at narrow spans. Keep at least the
+    # usual three MHz decimal places, but preserve smaller sample steps.
+    whole, decimals = f"{mhz:.7f}".split(".")
+    return f"{whole}.{decimals.rstrip('0').ljust(3, '0')} MHz"
+
+
+@dataclass(frozen=True)
+class RFLevel:
+    """Equivalent power and RMS voltage at the analyzer's terminated RF input."""
+
+    milliwatts: float
+    millivolts_rms: float
+    db_microvolts: float
+
+    @classmethod
+    def from_dbm(cls, dbm: float) -> "RFLevel":
+        milliwatts = 10 ** (dbm / 10)
+        millivolts = sqrt(milliwatts * RF_INPUT_OHMS * 1000)
+        return cls(milliwatts, millivolts, 20 * log10(millivolts * 1000))
+
+
+def format_axis_level(dbm: float, unit: str) -> str:
+    if unit == "dBm":
+        return f"{dbm:g}"
+    level = RFLevel.from_dbm(dbm)
+    if unit == "mW":
+        return f"{level.milliwatts:.3g}"
+    if unit == "mV RMS":
+        return f"{level.millivolts_rms:.3g}"
+    if unit == "dBµV":
+        return f"{level.db_microvolts:.1f}"
+    raise ValueError(f"Unknown amplitude unit: {unit}")
 
 
 @dataclass(frozen=True)

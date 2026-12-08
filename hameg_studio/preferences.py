@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from . import APP_NAME
+from .spectrum import DISPLAY_UNITS
 
 
 SETTINGS_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home()))
@@ -12,6 +13,7 @@ SETTINGS_FILE = SETTINGS_ROOT / APP_NAME / "settings.json"
 LEGACY_SETTINGS_FILE = SETTINGS_ROOT / "HAMEG Spectrum Studio" / "settings.json"
 TRACE_FOCUS_LEVELS = ("normal", "sharp", "soft")
 TRACE_INTENSITY_LEVELS = (100, 70, 40)
+TRACE_COLORS = ("default", "red", "yellow", "white", "blue", "brown")
 
 
 @dataclass
@@ -26,6 +28,9 @@ class Preferences:
     baud_rates: dict[str, int] = field(default_factory=dict)
     trace_focus: str = "normal"
     trace_intensity: int = 100
+    axis_unit: str = "dBm"
+    pulse_marker: bool = True
+    trace_color: str = "default"
 
     @classmethod
     def load(cls, path: Path = SETTINGS_FILE) -> "Preferences":
@@ -47,6 +52,9 @@ class Preferences:
             "fast_link": (True, False),
             "trace_focus": TRACE_FOCUS_LEVELS,
             "trace_intensity": TRACE_INTENSITY_LEVELS,
+            "axis_unit": DISPLAY_UNITS,
+            "pulse_marker": (True, False),
+            "trace_color": TRACE_COLORS,
         }.items():
             value = values.get(key)
             if type(value) is type(getattr(preferences, key)) and value in options:

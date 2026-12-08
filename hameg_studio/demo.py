@@ -20,6 +20,7 @@ class DemoAnalyzer:
         self.memory = None
         self.latest = None
         self._average: list[float] | None = None
+        self._maximum: tuple[int, ...] | None = None
         self.values = {
             "cf": 100.0, "sp": 100, "rl": -15.0, "at": 10, "bw": 120,
             "db": 10, "tg": 0, "tl": -10.0, "vf": 0, "vm": 0, "dm": 0,
@@ -44,8 +45,10 @@ class DemoAnalyzer:
         elif key == "rc" and value in self.slots:
             self.values.update(self.slots[value])
             self._average = None
+            self._maximum = None
         if key in AVERAGE_RESET_SETTINGS and value != self.values.get(key):
             self._average = None
+            self._maximum = None
         self.values[key] = value
         if key in ("sr", "st"):
             self.values["sp"] = max(0.0, self.values["st"] - self.values["sr"])
@@ -55,15 +58,13 @@ class DemoAnalyzer:
             self.values["st"] = self.values["cf"] + self.values["sp"] / 2
         return value
 
+    def set_trace_mode(self, mode: int) -> int:
+        if "dm" in self.profile.settings and (self.values["vm"] in (3, 4) or mode in (3, 4)):
+            self.set_value("dm", int(mode in (3, 4)))
+        return self.set_value("vm", mode)
+
     def set_average(self, enabled: bool) -> int:
-        """Select the model's instrument-style averaging mode in Demo."""
-        has_detector = "dm" in self.profile.settings
-        if enabled and has_detector:
-            self.set_value("dm", 1)
-        mode = self.set_value("vm", 3 if enabled else 0)
-        if not enabled and has_detector:
-            self.set_value("dm", 0)
-        return mode
+        return self.set_trace_mode(3 if enabled else 0)
 
     def execute(self, command: str):
         command = command.strip().lower()
@@ -76,6 +77,8 @@ class DemoAnalyzer:
             return self.model.removeprefix("HM")
         if command == "#vn":
             return "DEMO"
+        if command == "#dm":
+            return f"DM{self.values['dm']}"
         key = command[1:3]
         if len(command) == 3 and key in self.read_state():
             return f"{key.upper()}{self.values[key]}"
@@ -122,6 +125,10 @@ class DemoAnalyzer:
                     for previous, sample in zip(self._average, samples, strict=True)
                 ]
             samples = [round(sample) for sample in self._average]
+        elif self.values["vm"] == 4:
+            if self._maximum is not None:
+                samples = list(map(max, self._maximum, samples))
+            self._maximum = tuple(samples)
 
         self.latest = Trace(samples=tuple(samples), center_mhz=center)
         if self.memory is not None:
