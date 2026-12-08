@@ -1014,7 +1014,7 @@ class SpectrumStudio:
         self.marker_changed()
         self.update_message()
 
-        info = [self.profile.model]
+        info = ["1.5.3", self.profile.model]
         if online and not self.demo:
             info.extend((f"{self.analyzer.baud_rate} baud", "8N1"))
             if self.analyzer.firmware:
