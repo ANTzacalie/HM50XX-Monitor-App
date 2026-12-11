@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 PROJECT_FILES = (
     ".gitignore",
+    "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "build.ps1",

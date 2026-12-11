@@ -43,7 +43,10 @@ class SpectrumDisplay(tk.Canvas):
         self.stroke = colors["trace"]
         self.fill = colors["trace_fill"]
         self.outline_white = False
-        self.bounds = (0, 0, 1, 1)
+        self.bounds = None
+        self._grid_key = None
+        self._trace_key = None
+        self._trace_points: list[float] = []
         self.empty_hint = "trace_hint"
         self.trace_focus = "normal"
         self.trace_intensity = 100
@@ -59,7 +62,7 @@ class SpectrumDisplay(tk.Canvas):
         self.spectrum = spectrum
         if spectrum:
             for number, position in enumerate(self.markers.positions):
-                if position is not None and position >= len(spectrum.samples):
+                if position is not None and not 0 <= position < len(spectrum.samples):
                     self.markers.positions[number] = None
         self.empty_hint = empty_hint
         self.draw()
@@ -80,7 +83,7 @@ class SpectrumDisplay(tk.Canvas):
 
     def select_marker(self, index):
         self.markers.positions[self.markers.active] = index
-        self.draw()
+        self.draw_markers()
         self.marker_callback()
 
     def move_marker(self, offset):
@@ -90,32 +93,52 @@ class SpectrumDisplay(tk.Canvas):
                 self.select_marker(max(0, min(len(self.spectrum.samples) - 1, index + offset)))
 
     def place_marker(self, event):
+        if self.bounds is None or self.spectrum is None:
+            return
         left, top, right, bottom = self.bounds
-        if self.spectrum is not None and left <= event.x <= right and top <= event.y <= bottom:
+        if left <= event.x <= right and top <= event.y <= bottom:
             self.focus_set()
             fraction = (event.x - left) / (right - left)
             self.select_marker(round(fraction * (len(self.spectrum.samples) - 1)))
 
     def draw(self):
-        self.delete("all")
         left, top = max(65, self.mono.measure("-0.000123") + 12), 25
         right, bottom = self.winfo_width() - 24, self.winfo_height() - 58
-        if right <= left or bottom <= top:
+        spectrum = self.spectrum
+        bounds = (left, top, right, bottom) if right > left and bottom > top else None
+        if bounds is None:
+            if self.bounds is not None:
+                self.delete("all")
+                self._grid_key = self._trace_key = None
+                self._trace_points.clear()
+            self.bounds = None
             return
-        self.bounds = (left, top, right, bottom)
+        self.bounds = bounds
+        scale = None if spectrum is None else (
+            spectrum.center_mhz, spectrum.span_mhz, spectrum.reference_dbm, spectrum.scale_db,
+            spectrum.mode, spectrum.uncalibrated, len(spectrum.samples),
+        )
+        grid_key = (bounds, scale, self.axis_unit, self.empty_hint)
+        if grid_key != self._grid_key:
+            self.delete("all")
+            self._draw_grid()
+            self._grid_key = grid_key
+            self._trace_key = None
+        if spectrum is not None:
+            trace_key = (spectrum.samples, self.trace_focus, self.trace_intensity,
+                         self.stroke, self.fill, self.outline_white)
+            if trace_key != self._trace_key:
+                self._draw_trace(spectrum)
+                self._trace_key = trace_key
+        else:
+            self._trace_points.clear()
+        self.draw_markers()
+
+    def _draw_grid(self):
+        left, top, right, bottom = self.bounds
         width, height = right - left, bottom - top
         colors = self.colors
         spectrum = self.spectrum
-        points = []
-        if spectrum is not None:
-            top_fraction = COUNTS_PER_DIVISION * VERTICAL_DIVISIONS
-            for index, sample in enumerate(spectrum.samples):
-                x = left + width * index / (len(spectrum.samples) - 1)
-                fraction = min(1, max(0, (TOP_COUNT - sample) / top_fraction))
-                points.extend((x, top + height * fraction))
-            trace_fill = blend_trace_color(self.fill, colors["screen"], self.trace_intensity)
-            self.create_polygon(left, bottom, *points, right, bottom, fill=trace_fill)
-
         for division in range(HORIZONTAL_DIVISIONS + 1):
             x = left + width * division / HORIZONTAL_DIVISIONS
             self.create_line(x, top, x, bottom, fill=colors["cross" if division == 5 else "grid"])
@@ -165,30 +188,12 @@ class SpectrumDisplay(tk.Canvas):
         self.create_text(left + 4, top - 11, text=y_label, anchor="w",
                          font=self.mono, fill=colors["readout"])
 
-        if points:
+        if spectrum is not None:
             readout = self.translate("unknown_trace_mode" if spectrum.mode is None else f"mode_{spectrum.mode}")
             if spectrum.uncalibrated:
                 readout += f"  ·  {self.translate('uncalibrated')}"
             self.create_text(right, top - 11, text=readout, anchor="e",
                              font=self.mono, fill=colors["warning" if spectrum.uncalibrated else "readout"])
-            trace_color = blend_trace_color(self.stroke, colors["screen"], self.trace_intensity)
-            width = TRACE_WIDTHS[self.trace_focus]
-            if self.outline_white:
-                self.create_line(*points, fill=colors["readout"], width=width + 2)
-            self.create_line(*points, fill=trace_color, width=width, tags="trace")
-            for number in (1 - self.markers.active, self.markers.active):
-                index = self.markers.positions[number]
-                if index is None:
-                    continue
-                x, y = points[2 * index:2 * index + 2]
-                ink = colors[MARKER_COLORS[number]]
-                self.create_line(x, top, x, bottom, fill=ink, dash=(4, 5))
-                # Different shapes keep both cursors identifiable when they coincide.
-                if number == 0:
-                    self.create_polygon(x, y - 8, x + 8, y, x, y + 8, x - 8, y,
-                                        fill="", outline=ink, width=2)
-                else:
-                    self.create_rectangle(x - 4, y - 4, x + 4, y + 4, outline=ink, width=2)
         else:
             x, y = (left + right) / 2, (top + bottom) / 2
             self.create_text(x, y - 13, text=self.translate("trace_empty"),
@@ -196,3 +201,45 @@ class SpectrumDisplay(tk.Canvas):
             self.create_text(x, y + 20, text=self.translate(self.empty_hint),
                              font=("Segoe UI", 10), fill=colors["readout"],
                              width=max(200, width - 30))
+
+    def _draw_trace(self, spectrum):
+        left, top, right, bottom = self.bounds
+        width, height = right - left, bottom - top
+        colors = self.colors
+        points = []
+        top_fraction = COUNTS_PER_DIVISION * VERTICAL_DIVISIONS
+        for index, sample in enumerate(spectrum.samples):
+            x = left + width * index / (len(spectrum.samples) - 1)
+            fraction = min(1, max(0, (TOP_COUNT - sample) / top_fraction))
+            points.extend((x, top + height * fraction))
+        self._trace_points = points
+        self.delete("signal")
+        trace_fill = blend_trace_color(self.fill, colors["screen"], self.trace_intensity)
+        area = self.create_polygon(left, bottom, *points, right, bottom,
+                                   fill=trace_fill, tags="signal")
+        self.tag_lower(area)
+        trace_color = blend_trace_color(self.stroke, colors["screen"], self.trace_intensity)
+        stroke_width = TRACE_WIDTHS[self.trace_focus]
+        if self.outline_white:
+            self.create_line(*points, fill=colors["readout"], width=stroke_width + 2, tags="signal")
+        self.create_line(*points, fill=trace_color, width=stroke_width, tags=("signal", "trace"))
+
+    def draw_markers(self):
+        self.delete("markers")
+        if not self._trace_points:
+            return
+        _, top, _, bottom = self.bounds
+        for number in (1 - self.markers.active, self.markers.active):
+            index = self.markers.positions[number]
+            if index is None:
+                continue
+            x, y = self._trace_points[2 * index:2 * index + 2]
+            ink = self.colors[MARKER_COLORS[number]]
+            self.create_line(x, top, x, bottom, fill=ink, dash=(4, 5), tags="markers")
+            # Different shapes keep both cursors identifiable when they coincide.
+            if number == 0:
+                self.create_polygon(x, y - 8, x + 8, y, x, y + 8, x - 8, y,
+                                    fill="", outline=ink, width=2, tags="markers")
+            else:
+                self.create_rectangle(x - 4, y - 4, x + 4, y + 4,
+                                      outline=ink, width=2, tags="markers")

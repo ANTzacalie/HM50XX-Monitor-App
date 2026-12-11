@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '1.5.3',
+    [string]$Version = '1.5.6',
     [string]$PythonExecutable,
     [string]$InnoCompiler,
     [switch]$SkipInstaller
@@ -71,7 +71,7 @@ $env:PYINSTALLER_CONFIG_DIR = Join-Path $buildDirectory 'pyinstaller-cache'
 
 Push-Location -LiteralPath $repositoryRoot
 try {
-    foreach ($requiredFile in @('LICENSE', 'README.md')) {
+    foreach ($requiredFile in @('LICENSE', 'README.md', 'CHANGELOG.md')) {
         if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
             throw "Missing release file: $requiredFile."
         }
@@ -123,7 +123,7 @@ try {
     )
     Copy-Item -LiteralPath $pyInstallerLicense -Destination (Join-Path $licenseDirectory 'PyInstaller.txt')
 
-    Copy-Item -LiteralPath 'LICENSE', 'README.md' -Destination $applicationDirectory
+    Copy-Item -LiteralPath 'LICENSE', 'README.md', 'CHANGELOG.md' -Destination $applicationDirectory
     $readmeAssets = Join-Path $applicationDirectory 'doc\readme'
     New-Item -ItemType Directory -Path $readmeAssets -Force | Out-Null
     Copy-Item -Path 'doc\readme\*.png' -Destination $readmeAssets

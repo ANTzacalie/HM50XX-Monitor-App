@@ -18,6 +18,9 @@ FRAME_SIZE = 2048
 FRAME_BODY_SIZE = FRAME_SIZE - 1
 SAMPLE_COUNT = 2001
 MAX_TRACE_PREFIX = 64
+TRACE_INACTIVITY_SECONDS = 1.0
+TRACE_RECOVERY_QUIET_SECONDS = 0.3
+TRACE_RECOVERY_GRACE_SECONDS = 0.7
 CENTER_FIELD = slice(2016, 2026)
 CHECKSUM_FIELD = slice(2044, 2047)
 TERMINATOR = b"\r"
@@ -31,6 +34,8 @@ PRIORITY_QUERIES = ("du", "tg", "tl", "cf", "sp", "rl", "db", "vm", "dm")
 STATE_READ_BUDGET_SECONDS = 3.0
 MISSING_READBACK_RETRY_SECONDS = 10.0
 SINGLE_SHOT_SECONDS = 1.0
+DETECTED_VIEWS = (3, 4)
+HM5014_DETECTOR_PROTECTED = {"cf", "sp", "bw", "vf", "at", "rl", "db", "sv", "rc"}
 Number = int | float
 
 
@@ -48,6 +53,15 @@ class ModelMismatch(ProtocolError):
 
 class RemoteReleaseError(ProtocolError):
     """The port closed without confirmation that the front panel is available."""
+
+
+class DetectionRestoreError(ProtocolError):
+    """The setting was applied but the previous detector state was not confirmed."""
+
+    def __init__(self, key: str, actual: Number):
+        self.key = key
+        self.actual = actual
+        super().__init__(f"#{key} was applied, but the prior detection state was not restored.")
 
 
 class TraceTransferError(ProtocolError):
@@ -131,6 +145,7 @@ class SerialAnalyzer:
         self._remote = False
         self._single_shot_started = False
         self._single_shot_ready_at = 0.0
+        self._trace_recovery_until: float | None = None
         self._readback_retry_at: dict[str, float] = {}
         self.model = profile.model
         self.firmware = ""
@@ -225,25 +240,52 @@ class SerialAnalyzer:
             self._change_baud(int(command[3:]))
             return self.baud_rate
 
-        if key == "sp" and self.model == "HM5014-2":
-            previous_mode = self._read_value("vm")
-            if previous_mode not in (3, 4):
-                return self._write_setting(key, value, command, level_unit)
-            current_span = self._read_value("sp")
-            if current_span == int(command[3:]):
-                return current_span
-            if self._read_value("dm") == 1:
-                # Detection accumulates sweeps on one frequency grid. Start a
-                # fresh buffer on the new grid and restore the view even on failure.
-                try:
-                    if self.set_trace_mode(0) != 0:
-                        raise ProtocolError("The instrument did not return to trace A.")
-                    return self._write_setting(key, value, command, level_unit)
-                finally:
-                    if self.set_trace_mode(previous_mode) != previous_mode:
-                        raise ProtocolError("The instrument did not restore the selected trace mode.")
-
+        if self.model == "HM5014-2" and key in HM5014_DETECTOR_PROTECTED:
+            return self._write_with_detection_suspended(key, value, command, level_unit)
         return self._write_setting(key, value, command, level_unit)
+
+    def _write_with_detection_suspended(self, key, value, command: str, level_unit: int) -> Number:
+        mode = int(self._read_value("vm"))
+        detection = int(self._read_value("dm"))
+        if mode not in DETECTED_VIEWS and not detection:
+            return self._write_setting(key, value, command, level_unit)
+
+        # A redundant setting should not clear the user's accumulated trace.
+        setting = self.profile.settings[key]
+        if setting.readable:
+            actual = self._read_value(key, level_unit)
+            if Decimal(str(actual)) == setting.validate(value):
+                return actual
+
+        try:
+            self._set_detection_state(0, 0)
+            actual = self._write_setting(key, value, command, level_unit)
+        except ProtocolError as error:
+            try:
+                self._set_detection_state(mode, detection)
+            except (ProtocolError, OSError) as restore_error:
+                error.add_note(f"The previous detector state could not be restored: {restore_error}")
+            raise
+
+        try:
+            self._set_detection_state(mode, detection)
+        except ProtocolError as error:
+            raise DetectionRestoreError(key, actual) from error
+        return actual
+
+    def _set_detection_state(self, mode: int, detection: int) -> None:
+        # Firmware can change DM along with VM, or a recalled slot can change
+        # both. Verify the pair using readings from the current transition.
+        if mode in DETECTED_VIEWS and detection == 1 and self._read_value("dm") != 1:
+            if self.set_value("dm", 1) != 1:
+                raise ProtocolError("The instrument did not start detection.")
+        if self._read_value("vm") != mode and self.set_value("vm", mode) != mode:
+            raise ProtocolError(f"The instrument did not select trace mode {mode}.")
+        if self._read_value("dm") != detection:
+            if self.set_value("dm", detection) != detection:
+                raise ProtocolError(f"The instrument did not set detection to {detection}.")
+            if self._read_value("vm") != mode:
+                raise ProtocolError(f"The instrument did not remain in trace mode {mode}.")
 
     def _write_setting(self, key, value, command: str, level_unit: int) -> Number:
         setting = self.profile.settings[key]
@@ -274,16 +316,16 @@ class SerialAnalyzer:
         self.profile.settings["vm"].validate(requested)
         if "dm" not in self.profile.settings:
             return int(self.set_value("vm", requested))
-        detected_view = requested in (3, 4)
-        leaving_detector = not detected_view and self._read_value("vm") in (3, 4)
+        detected_view = requested in DETECTED_VIEWS
+        leaving_detector = not detected_view and self._read_value("vm") in DETECTED_VIEWS
         started_detection = detected_view and self._read_value("dm") == 0
         if started_detection and self.set_value("dm", 1) != 1:
             raise ProtocolError("The instrument did not start detection.")
         mode = int(self.set_value("vm", requested))
-        if mode in (3, 4) and detected_view and self._read_value("dm") == 0:
+        if mode in DETECTED_VIEWS and detected_view and self._read_value("dm") == 0:
             if self.set_value("dm", 1) != 1:
                 raise ProtocolError("The selected trace buffer is not updating.")
-        if mode not in (3, 4) and (leaving_detector or started_detection):
+        if mode not in DETECTED_VIEWS and (leaving_detector or started_detection):
             if self.set_value("dm", 0) != 0:
                 raise ProtocolError("The instrument did not stop detection.")
         return mode
@@ -311,7 +353,11 @@ class SerialAnalyzer:
                     value = self.profile.parse_reply(key, key + argument, level_unit=unit)
                 else:
                     value = float(argument) if "." in argument else int(argument)
-                actual = self.set_value(key, value)
+                if key == "vm":
+                    mode = setting.validate(value)
+                    actual = self.set_trace_mode(int(mode))
+                else:
+                    actual = self.set_value(key, value)
                 return f"BR{actual}" if key == "br" else "RD"
 
         if command == "#hm":
@@ -340,8 +386,7 @@ class SerialAnalyzer:
             self._port.close()
 
     def _release_remote(self) -> None:
-        # Some sessions finish with RD only, others with a readable KL0.
-        # Send the setter once. Prefer explicit lock state whenever available.
+        # RD acknowledges the command. KL0 confirms front-panel control.
         def lock_state(line: str) -> bool:
             return re.fullmatch(r"KL\s*[01]", line, re.IGNORECASE) is not None
 
@@ -352,13 +397,12 @@ class SerialAnalyzer:
             )
         if acknowledgment.endswith("0"):
             return
-        last_state = acknowledgment
+        last_state = acknowledgment if lock_state(acknowledgment) else ""
         for _ in range(2):
             try:
                 last_state = self._exchange_line("#kl", lock_state, allow_idle_line=True)
             except ProtocolTimeout:
-                if last_state.upper() == "RD":
-                    return
+                continue
             else:
                 if last_state.endswith("0"):
                     return
@@ -450,6 +494,9 @@ class SerialAnalyzer:
                     # not finished. Its data are documented as invalid.
                     if len(error.response) < FRAME_BODY_SIZE:
                         raise
+                    if len(error.response) == FRAME_SIZE and error.response.endswith(TERMINATOR):
+                        # The documented invalid first measurement arrived whole.
+                        self._trace_recovery_until = None
                 self._single_shot_started = True
                 return "Sweep started. The next #ss1 returns its data."
             return self._capture_command(command)
@@ -470,8 +517,9 @@ class SerialAnalyzer:
         limit = FRAME_SIZE + MAX_TRACE_PREFIX
         deadline = time.monotonic() + limit * 10 / self.baud_rate + 2.0
         response = bytearray()
+        inactivity_deadline = deadline
         tail_timeouts = 0
-        while len(response) < limit and time.monotonic() < deadline:
+        while len(response) < limit and time.monotonic() < min(deadline, inactivity_deadline):
             # Read the nominal block first, then allow room for framing bytes
             # before it. CR and RD inside the binary samples are ordinary data.
             target = FRAME_SIZE if len(response) < FRAME_SIZE else limit
@@ -484,6 +532,10 @@ class SerialAnalyzer:
                 continue
             tail_timeouts = 0
             response.extend(chunk)
+            if len(response) > MAX_TRACE_PREFIX:
+                # The binary block has started. Once the wire goes quiet, a
+                # truncated block need not hold up the next acquisition.
+                inactivity_deadline = time.monotonic() + TRACE_INACTIVITY_SECONDS
             trace = _find_trace(response)
             if trace is not None:
                 return trace
@@ -494,7 +546,39 @@ class SerialAnalyzer:
             trace = _find_trace(response, missing_terminator=True)
             if trace is not None:
                 return trace
+        # A late tail or a whole late block may arrive after reset_input_buffer.
+        # Allow the pending transmission to finish before sending any command.
+        remaining_bytes = max(0, FRAME_SIZE - len(response))
+        self._trace_recovery_until = (
+            time.monotonic() + remaining_bytes * 10 / self.baud_rate + TRACE_RECOVERY_GRACE_SECONDS
+        )
         raise TraceTransferError(command, self.model, self.firmware, self.baud_rate, bytes(response))
+
+    def _recover_trace_input(self) -> None:
+        if self._trace_recovery_until is None:
+            return
+        now = time.monotonic()
+        quiet_until = now + TRACE_RECOVERY_QUIET_SECONDS
+        deadline = max(now, self._trace_recovery_until) + TRACE_INACTIVITY_SECONDS
+        while now < deadline:
+            # Read and discard before checking for quiet, including bytes
+            # that collected in the adapter while the worker was idle.
+            chunk = self._port.read(256)
+            now = time.monotonic()
+            if chunk:
+                quiet_until = now + TRACE_RECOVERY_QUIET_SECONDS
+            elif now >= max(quiet_until, self._trace_recovery_until):
+                self._trace_recovery_until = None
+                try:
+                    found_model = self._read_identity()
+                except ProtocolTimeout:
+                    self._trace_recovery_until = time.monotonic() + TRACE_RECOVERY_GRACE_SECONDS
+                    raise
+                if found_model != self.model:
+                    self._remote = False
+                    raise ModelMismatch(f"Expected {self.model} during recovery, received {found_model}.")
+                return
+        raise ProtocolTimeout("Serial input did not become quiet after an incomplete trace.")
 
     def _exchange_line(
         self, command: str, accepts: Callable[[str], bool], timeout: float = 1.2,
@@ -519,6 +603,7 @@ class SerialAnalyzer:
         raise ProtocolTimeout(f"No expected reply to {command} at {self.baud_rate} baud.")
 
     def _send(self, command: str) -> None:
+        self._recover_trace_input()
         self._port.reset_input_buffer()
         payload = command.encode("ascii") + TERMINATOR
         if self._port.write(payload) != len(payload):

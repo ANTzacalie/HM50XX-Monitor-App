@@ -22,7 +22,9 @@
   <img src="doc/readme/demo-preview.png" alt="Application demonstration video coming soon" width="900">
 </p>
 
-<p align="center">Version <strong>1.5.3</strong> · 09/12/2026</p>
+<p align="center">Version <strong>1.5.6</strong> · 11/12/2026</p>
+
+See the [changelog](CHANGELOG.md) for the latest fixes.
 
 ## Getting started
 
@@ -77,7 +79,7 @@ The display uses a ten-by-eight graticule. With verified settings, it maps sampl
 
 - Use the **M1 / M2** buttons to choose a software marker. Click the graph to place it, select **Peak** to find the highest sample, or use **←** and **→** to move one sample. **Clear** removes the selected marker.
 - Select **Average** to display averaging performed by the analyzer. Select it again to return to trace A. While paused, select **Capture** to see the new trace.
-- Changing span on the HM5014-2 during active averaging starts a fresh hardware average at the accepted span. The previous average belongs to the old frequency grid.
+- On the HM5014-2, changing a setting locked by active Average or Max Hold, such as span or center frequency, briefly switches to trace A and stops the detector. The app applies the change, then restores the selected trace mode so accumulation starts fresh. This applies to both the graphical controls and the serial console.
 - Use **FOCUS** and **INTENS** under **PC display** for trace width and contrast. The instrument's CRT controls are on its front panel.
 
 ### Reading peaks and measuring bandwidth
@@ -168,11 +170,11 @@ The HM5014-2 tracking generator follows the analyzer sweep from 0.15 to 1,050 MH
 | --- | --- |
 | COM port missing | Check Device Manager, then select **Scan**. |
 | Port busy | Close other serial utilities using the COM port. |
-| Connection lost | A serial I/O error or three consecutive failed status reads closes the session. Reattach the adapter and choose **Reconnect**. If Windows assigned a different port, use **Scan** first. The app verifies the model and reads the new session's settings. |
+| Connection lost | A serial I/O error or three consecutive failed status reads closes the session. The app makes up to three attempts on the same COM port, verifies the model and reads the new session's settings. If it cannot reconnect, it displays a warning and stops trying. If Windows assigned a different port, use **Scan** to select it. |
 | Instrument replies are missing | Check model, baud, and straight-through wiring. On an HM5530 with HO720, check its selected interface. |
 | Settings are visible but cannot be edited | Select **Instrument → Take control**. |
 | Trace fails verification | Live retries automatically and keeps the last verified trace. For a single capture, select **Capture** again. Select **Instrument → Save trace diagnostic** to export the rejected response. |
-| Local control could not be confirmed | The COM port has closed. Check the analyzer's REMOTE indicator and use its LOCAL button if still lit. Disconnect sends `#kl0` once and checks for acknowledgment or local-state readback. |
+| Local control could not be confirmed | The COM port has closed. Check the analyzer's REMOTE indicator and use its LOCAL button if still lit. Disconnect sends `#kl0` once and requires `KL0` to confirm that the front panel is in local control. |
 | Trace stops in triggered mode | Check single-shot and external trigger settings. |
 
 ## Project structure

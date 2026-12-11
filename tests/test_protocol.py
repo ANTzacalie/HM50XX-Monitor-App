@@ -178,7 +178,7 @@ class SimulatedPort:
             return self.trace_reply
         if command == "#ss1" and self.model == "HM5014-2":
             self.singles_sent += 1
-            return self.trace_reply if self.singles_sent > 1 else bytes(2048)
+            return self.trace_reply if self.singles_sent > 1 else bytes(2047) + b"\r"
         if command_key == "br":
             if self.accept_baud_change:
                 self.device_baud = int(argument)
@@ -194,6 +194,25 @@ class SimulatedPort:
                 argument = self.override_test_level
             self.settings[command_key] = argument
         return b"" if command in self.lost_acknowledgments else b"RD\r"
+
+
+class DetectionLockedPort(SimulatedPort):
+    """Keep the original settings if a protected write arrives during detection."""
+
+    def __init__(self):
+        super().__init__("HM5014-2")
+        self.locked_commands = []
+        self.refused_commands = set()
+
+    def reply_to(self, command):
+        if command in self.refused_commands:
+            return b"RD\r"  # Acknowledge the command without changing readback.
+        protected = {"cf", "sp", "bw", "vf", "at", "rl", "db", "sv", "rc"}
+        if len(command) > 3 and command[1:3] in protected:
+            if self.settings["vm"] in {"3", "4"} or self.settings["dm"] == "1":
+                self.locked_commands.append(command)
+                return b"RD\r"
+        return super().reply_to(command)
 
 
 class SerialAnalyzerTests(unittest.TestCase):
@@ -238,6 +257,15 @@ class SerialAnalyzerTests(unittest.TestCase):
         self.assertEqual((connection.settings["vm"], connection.settings["dm"]), ("4", "1"))
         self.assertEqual(session.set_trace_mode(1), 1)
         self.assertEqual(connection.settings["dm"], "0")
+
+    def test_console_trace_modes_control_the_hm5014_detector(self):
+        connection = SimulatedPort("HM5014-2")
+        session = self.connect(connection)
+        for mode, detector in ((3, "1"), (0, "0"), (4, "1"), (0, "0")):
+            with self.subTest(mode=mode):
+                self.assertEqual(session.execute(f"#vm{mode}"), "RD")
+                self.assertEqual(connection.settings["vm"], str(mode))
+                self.assertEqual(connection.settings["dm"], detector)
 
     def connect(self, connection, *, model=None, fast=False):
         profile = PROFILES[model or connection.model]
@@ -336,7 +364,100 @@ class SerialAnalyzerTests(unittest.TestCase):
                 self.assertEqual(session.capture().samples, tuple(SAMPLES))
         before = len(connection.writes)
         session.set_value("sp", span)
-        self.assertEqual(connection.writes[before:], [b"#vm\r", b"#sp\r"])
+        self.assertTrue(all(len(command) == 4 for command in connection.writes[before:]))
+
+    def test_hm5014_temporarily_suspends_detection_for_protected_controller_writes(self):
+        changes = (
+            ("cf", 502.125), ("sp", 5), ("bw", 9), ("vf", 0), ("at", 30),
+            ("rl", -18), ("db", 5), ("sv", 2), ("rc", 2),
+        )
+        for mode in (3, 4):
+            connection = DetectionLockedPort()
+            session = self.connect(connection)
+            session.set_trace_mode(mode)
+            for key, value in changes:
+                with self.subTest(mode=mode, key=key):
+                    start = len(connection.writes)
+                    self.assertEqual(session.set_value(key, value), value)
+                    writes = connection.writes[start:]
+                    command = session.profile.setting_command(key, value).encode("ascii") + b"\r"
+                    self.assertEqual(writes.count(command), 1)
+                    self.assertLess(writes.index(b"#vm0\r"), writes.index(command))
+                    self.assertLess(writes.index(b"#dm0\r"), writes.index(command))
+                    self.assertGreater(writes.index(f"#vm{mode}\r".encode("ascii")), writes.index(command))
+                    self.assertEqual((connection.settings["vm"], connection.settings["dm"]), (str(mode), "1"))
+            self.assertEqual(connection.locked_commands, [])
+
+    def test_hm5014_console_center_change_restores_max_hold_without_same_value_reset(self):
+        connection = DetectionLockedPort()
+        session = self.connect(connection)
+        session.set_trace_mode(4)
+        start = len(connection.writes)
+        self.assertEqual(session.execute("#cf0500.000"), "RD")
+        self.assertTrue(all(len(command) == 4 for command in connection.writes[start:]))
+
+        self.assertEqual(session.execute("#cf0502.125"), "RD")
+        self.assertEqual(connection.settings["cf"], "0502.125")
+        self.assertEqual((connection.settings["vm"], connection.settings["dm"]), ("4", "1"))
+        self.assertEqual(connection.locked_commands, [])
+
+    def test_hm5014_protected_write_requires_readback_confirmation_of_suspension(self):
+        for refused in ("#vm0", "#dm0"):
+            with self.subTest(refused=refused):
+                connection = DetectionLockedPort()
+                session = self.connect(connection)
+                session.set_trace_mode(3)
+                connection.refused_commands.add(refused)
+                with self.assertRaises(ProtocolError):
+                    session.set_value("cf", 502.125)
+                self.assertNotIn(b"#cf0502.125\r", connection.writes)
+                self.assertEqual(connection.settings["cf"], "0500.000")
+                self.assertEqual(connection.locked_commands, [])
+
+    def test_hm5014_restore_failure_surfaces_after_one_applied_write(self):
+        connection = DetectionLockedPort()
+        session = self.connect(connection)
+        session.set_trace_mode(4)
+        connection.refused_commands.add("#vm4")
+        with self.assertRaisesRegex(ProtocolError, "restore") as error:
+            session.set_value("cf", 502.125)
+        self.assertEqual(error.exception.key, "cf")
+        self.assertEqual(error.exception.actual, 502.125)
+        self.assertEqual(connection.writes.count(b"#cf0502.125\r"), 1)
+        self.assertEqual(connection.settings["cf"], "0502.125")
+        self.assertNotEqual(connection.settings["vm"], "4")
+
+    def test_hm5014_retuning_restores_detector_and_view_independently(self):
+        for mode, detector in (("3", "0"), ("0", "1")):
+            with self.subTest(mode=mode, detector=detector):
+                connection = DetectionLockedPort()
+                session = self.connect(connection)
+                connection.settings.update(vm=mode, dm=detector)
+                self.assertEqual(session.set_value("cf", 502.125), 502.125)
+                self.assertEqual((connection.settings["vm"], connection.settings["dm"]), (mode, detector))
+                self.assertEqual(connection.locked_commands, [])
+
+    def test_hm5014_confirms_applied_center_when_acknowledgment_is_lost(self):
+        connection = DetectionLockedPort()
+        session = self.connect(connection)
+        session.set_trace_mode(4)
+        connection.lost_acknowledgments.add("#cf0502.125")
+        with patch("hameg_studio.protocol.time.monotonic", side_effect=count(step=0.01)):
+            self.assertEqual(session.set_value("cf", 502.125), 502.125)
+        self.assertEqual(connection.writes.count(b"#cf0502.125\r"), 1)
+        self.assertEqual((connection.settings["vm"], connection.settings["dm"]), ("4", "1"))
+
+    def test_hm5014_center_timeout_survives_failed_restore_without_replay(self):
+        connection = DetectionLockedPort()
+        session = self.connect(connection)
+        session.set_trace_mode(4)
+        connection.ignored_queries.add("#cf0502.125")
+        connection.refused_commands.add("#vm4")
+        with patch("hameg_studio.protocol.time.monotonic", side_effect=count(step=0.01)):
+            with self.assertRaisesRegex(ProtocolTimeout, "#cf0502.125"):
+                session.set_value("cf", 502.125)
+        self.assertEqual(connection.writes.count(b"#cf0502.125\r"), 1)
+        self.assertEqual(connection.writes.count(b"#vm4\r"), 2)
 
     def test_failed_span_change_restores_average_without_replaying_span(self):
         connection = SimulatedPort("HM5014-2")
@@ -372,7 +493,7 @@ class SerialAnalyzerTests(unittest.TestCase):
                 session.close()
         self.assertFalse(connection.is_open)
 
-    def test_disconnect_accepts_ack_or_local_readback_and_closes_once(self):
+    def test_disconnect_requires_local_readback_and_closes_once_on_both_models(self):
         class ReleasePort(SimulatedPort):
             def reply_to(self, command):
                 if command == "#kl0":
@@ -391,11 +512,11 @@ class SerialAnalyzerTests(unittest.TestCase):
                     connection = ReleasePort(model)
                     session = self.connect(connection)
                     with patch("hameg_studio.protocol.time.monotonic", side_effect=count(step=0.01)):
-                        if readback in (b"KL1\r", b"KL10") or not (acknowledgment or readback):
+                        if acknowledgment == b"KL0\r" or readback in (b"KL0\r", b"KL 0"):
+                            session.close()
+                        else:
                             with self.assertRaises(RemoteReleaseError):
                                 session.close()
-                        else:
-                            session.close()
                     session.close()
                     self.assertFalse(connection.is_open)
                     self.assertEqual(connection.writes.count(b"#kl0\r"), 1)
@@ -492,6 +613,112 @@ class SerialAnalyzerTests(unittest.TestCase):
             connection.tail_delayed = False
             self.assertEqual(session.capture().samples, tuple(SAMPLES))
             self.assertTrue(connection.tail_delayed)
+
+    def test_stalled_partial_trace_releases_the_next_capture_at_slow_baud(self):
+        for model in PROFILES:
+            with self.subTest(model=model):
+                connection = SimulatedPort(model, device_baud=4800)
+                session = self.connect(connection)
+                full_frame = trace_frame()
+                connection.trace_reply = full_frame[:1024]
+                now = 0.0
+                original_read = connection.read
+
+                def timed_read(size):
+                    nonlocal now
+                    data = original_read(size)
+                    now += len(data) * 10 / 4800 if data else 0.1
+                    return data
+
+                with patch.object(connection, "read", timed_read):
+                    with patch("hameg_studio.protocol.time.monotonic", lambda: now):
+                        with self.assertRaises(TraceTransferError) as failure:
+                            session.capture()
+                        self.assertEqual(failure.exception.response, full_frame[:1024])
+                        self.assertLess(now, 3.4)
+                        connection.trace_reply = full_frame
+                        start = now
+                        self.assertEqual(session.capture(), Trace(tuple(SAMPLES), 500))
+                        self.assertGreater(now - start, 4)
+
+    def test_late_block_or_tail_is_drained_before_new_command_on_both_models(self):
+        late_frame = trace_frame(samples=bytes([19]) * 2001)
+        next_frame = trace_frame(samples=bytes([71]) * 2001)
+        for model in PROFILES:
+            for cut in (0, 1024):
+                with self.subTest(model=model, bytes_before_timeout=cut):
+                    connection = SimulatedPort(model, device_baud=4800)
+                    session = self.connect(connection)
+                    now = 0.0
+                    arrive_at = None
+                    original_read = connection.read
+
+                    def timed_read(size):
+                        nonlocal now, arrive_at
+                        if arrive_at is not None and now >= arrive_at:
+                            connection.pending.extend(late_frame[cut:])
+                            arrive_at = None
+                        data = original_read(size)
+                        now += len(data) * 10 / 4800 if data else 0.1
+                        return data
+
+                    with patch.object(connection, "read", timed_read):
+                        with patch("hameg_studio.protocol.time.monotonic", lambda: now):
+                            connection.trace_reply = late_frame[:cut]
+                            with self.assertRaises(TraceTransferError):
+                                session.capture()
+                            arrive_at = now + 0.35
+                            connection.trace_reply = next_frame
+                            self.assertEqual(session.capture().samples, (71,) * 2001)
+                            self.assertIsNone(arrive_at)
+                            self.assertEqual(connection.writes[-3:], [b"#bm1\r", b"#hm\r", b"#bm1\r"])
+
+    def test_no_command_sent_while_truncated_trace_is_still_streaming(self):
+        model = "HM5014-2"
+        connection = SimulatedPort(model)
+        session = self.connect(connection)
+        now = 0.0
+        original_read = connection.read
+        noisy = False
+
+        def timed_read(size):
+            nonlocal now
+            now += 0.1
+            return bytes(size) if noisy else original_read(size)
+
+        with patch.object(connection, "read", timed_read):
+            with patch("hameg_studio.protocol.time.monotonic", lambda: now):
+                connection.trace_reply = trace_frame()[:1024]
+                with self.assertRaises(TraceTransferError):
+                    session.capture()
+                count_before = len(connection.writes)
+                noisy = True
+                with self.assertRaisesRegex(ProtocolTimeout, "did not become quiet"):
+                    session.read_state()
+                self.assertEqual(len(connection.writes), count_before)
+                noisy = False
+                self.assertEqual(session.read_state()["kl"], 1)
+
+    def test_trace_recovery_rechecks_identity_before_sending_a_setting(self):
+        connection = SimulatedPort("HM5014-2")
+        session = self.connect(connection)
+        now = 0.0
+        read = connection.read
+
+        def timed_read(size):
+            nonlocal now
+            now += 0.1
+            return read(size)
+
+        with patch.object(connection, "read", timed_read):
+            with patch("hameg_studio.protocol.time.monotonic", lambda: now):
+                connection.trace_reply = trace_frame()[:1024]
+                with self.assertRaises(TraceTransferError):
+                    session.capture()
+                connection.model = "HM5530"
+                with self.assertRaises(ModelMismatch):
+                    session.set_value("tg", 1)
+                self.assertEqual(connection.writes[-2:], [b"#bm1\r", b"#hm\r"])
 
     def test_hm5014_still_rejects_bad_checksum_or_missing_center_in_recovery(self):
         frame = trace_frame()

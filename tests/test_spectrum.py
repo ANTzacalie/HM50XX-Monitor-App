@@ -1,8 +1,13 @@
 import unittest
+import tkinter as tk
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from hameg_studio.display import SpectrumDisplay
 from hameg_studio.profiles import PROFILES
 from hameg_studio.protocol import Trace
-from hameg_studio.spectrum import RFLevel, spectrum_from_trace
+from hameg_studio.spectrum import RFLevel, TraceMarkers, spectrum_from_trace
+from hameg_studio.theme import PALETTES
 
 
 class MarkerLevelTests(unittest.TestCase):
@@ -38,3 +43,44 @@ class MarkerLevelTests(unittest.TestCase):
     def test_out_of_range_reference_cannot_be_used_for_conversions(self):
         with self.assertRaises(ValueError):
             PROFILES["HM5014-2"].parse_reply("rl", "RL99999")
+
+
+class DisplayUpdateTests(unittest.TestCase):
+    def test_marker_updates_reuse_trace_and_new_frames_keep_graticule(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        markers = TraceMarkers([1, 0])
+        changed = Mock()
+        plot = SpectrumDisplay(root, PALETTES["dark"], str, markers, changed)
+        state = {"vm": 0, "sp": 20, "db": 10, "rl": 0}
+        first = spectrum_from_trace(Trace((204, 229, 204), 50), state)
+        second = spectrum_from_trace(Trace((204, 214, 204), 50), state)
+        with patch.object(plot, "winfo_width", return_value=650), patch.object(
+            plot, "winfo_height", return_value=340
+        ):
+            plot.show(first)
+            trace = plot.find_withtag("trace")
+            labels = {item for item in plot.find_all() if plot.type(item) == "text"}
+            plot.move_marker(1)
+            self.assertEqual(markers.positions, [2, 0])
+            self.assertEqual(plot.find_withtag("trace"), trace)
+            changed.assert_called_once_with()
+            self.assertEqual(len(plot.find_withtag("markers")), 4)
+
+            old_trace_points = plot.coords("trace")
+            plot.show(second)
+            self.assertTrue(labels.issubset(plot.find_all()))
+            self.assertNotEqual(plot.coords("trace"), old_trace_points)
+            self.assertEqual(markers.positions, [2, 0])
+            self.assertEqual(len(plot.find_withtag("markers")), 4)
+
+            left, top, _, _ = plot.bounds
+            with patch.object(plot, "winfo_height", return_value=50):
+                plot.draw()
+                self.assertIsNone(plot.bounds)
+                plot.place_marker(SimpleNamespace(x=left, y=top))
+                self.assertEqual(markers.positions, [2, 0])
+            plot.draw()
+            self.assertIsNotNone(plot.bounds)
+            self.assertEqual(len(plot.find_withtag("markers")), 4)

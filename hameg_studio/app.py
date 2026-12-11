@@ -14,13 +14,16 @@ from tkinter import filedialog, messagebox, ttk
 from serial import SerialException
 from serial.tools import list_ports
 
-from . import APP_NAME, DEVELOPER_NAME, LICENSE_NAME, PROJECT_URL, RELEASE_DATE
+from . import APP_NAME, APP_VERSION, DEVELOPER_NAME, LICENSE_NAME, PROJECT_URL, RELEASE_DATE
 from .demo import DemoAnalyzer
 from .display import MARKER_COLORS, TRACE_PALETTE, SpectrumDisplay, blend_trace_color
 from .i18n import translate
 from .preferences import Preferences, TRACE_COLORS, TRACE_FOCUS_LEVELS, TRACE_INTENSITY_LEVELS
 from .profiles import PROFILES
-from .protocol import ProtocolError, RemoteReleaseError, SerialAnalyzer, TraceTransferError
+from .protocol import (
+    DetectionRestoreError, ModelMismatch, ProtocolError, RemoteReleaseError, SerialAnalyzer,
+    TraceTransferError,
+)
 from .spectrum import (
     DISPLAY_UNITS, RF_INPUT_OHMS, RFLevel, TraceMarkers, frequency_text,
     spectrum_from_trace,
@@ -36,6 +39,7 @@ CONTROL_TABS = {
 ON_OFF_SETTINGS = {"vf", "ra", "ba", "dm", "es", "et"}
 OPTION_LABELS = {"vm": "mode", "mk": "marker"}
 FIXED_BNC_TEST_MHZ = 48
+RECONNECT_DELAYS = (1.0, 2.0, 4.0)
 
 
 @dataclass
@@ -45,6 +49,15 @@ class Control:
     apply_button: ttk.Button | None
     options: dict[str, int]
     shown_value: str = ""
+
+
+@dataclass
+class ReconnectPlan:
+    port: str
+    baud: int
+    live: bool
+    due: float
+    attempts: int = 0
 
 
 class SpectrumStudio:
@@ -70,6 +83,7 @@ class SpectrumStudio:
         self.next_pulse = 0
         self.failed_state_reads = 0
         self.lost_link = False
+        self.reconnect_plan: ReconnectPlan | None = None
         self.port_names = []
         self.port = tk.StringVar()
         self.baud = tk.StringVar()
@@ -266,7 +280,7 @@ class SpectrumStudio:
         if selected == self.markers.active or not self.spectrum:
             return
         self.markers.active = selected
-        self.plot.draw()
+        self.plot.draw_markers()
         self.marker_changed()
 
     def change_axis_unit(self, _event=None):
@@ -517,6 +531,7 @@ class SpectrumStudio:
     def select_model(self, model, restart_demo=False):
         self.profile = PROFILES[model]
         self.lost_link = False
+        self.reconnect_plan = None
         self.preferences.model = model
         self.port.set("")
         self.baud.set("")
@@ -533,6 +548,7 @@ class SpectrumStudio:
         if port not in self.port_names:
             self.set_message("no_port_hint", True)
             return
+        self.reconnect_plan = None
         baud = int(baud_text) if baud_text.isdecimal() else None
         fast = self.preferences.fast_link and baud is None
         self.preferences.ports[self.profile.model] = port
@@ -542,18 +558,45 @@ class SpectrumStudio:
             self.preferences.baud_rates[self.profile.model] = baud
         self.save_preferences()
         self.set_message("connecting")
-        profile = self.profile
-
-        def connect():
-            analyzer = SerialAnalyzer.connect(profile, port, baud, fast)
-            try:
-                return analyzer, analyzer.read_state()
-            except Exception:
-                with suppress(OSError, ProtocolError):
-                    analyzer.close()
-                raise
-
+        connect = partial(self.open_analyzer, self.profile, port, baud, fast)
         self.submit("connecting", connect, lambda result: self.connected(*result))
+
+    @staticmethod
+    def open_analyzer(profile, port, baud, fast=False):
+        analyzer = SerialAnalyzer.connect(profile, port, baud, fast)
+        try:
+            return analyzer, analyzer.read_state()
+        except Exception:
+            with suppress(OSError, ProtocolError):
+                analyzer.close()
+            raise
+
+    def retry_connection(self):
+        plan = self.reconnect_plan
+        baud = plan.baud if plan.attempts == 0 else None
+        plan.attempts += 1
+        connect = partial(self.open_analyzer, self.profile, plan.port, baud)
+        self.set_message("reconnecting", port=plan.port, attempt=plan.attempts, limit=len(RECONNECT_DELAYS))
+        self.submit("reconnecting", connect, self.reconnected)
+
+    def reconnected(self, result):
+        analyzer, state = result
+        plan = self.reconnect_plan
+        self.connected(analyzer, state, resume_live=plan.live)
+        if not self.closing:
+            if self.baud.get().isdecimal() and int(self.baud.get()) != analyzer.baud_rate:
+                self.baud.set(str(analyzer.baud_rate))
+                self.preferences.baud_rates[self.profile.model] = analyzer.baud_rate
+                self.save_preferences()
+            self.set_message("reconnected", port=plan.port)
+
+    def reconnect_failed(self, error):
+        plan = self.reconnect_plan
+        if isinstance(error, ModelMismatch) or plan.attempts >= len(RECONNECT_DELAYS):
+            self.reconnect_plan = None
+            self.set_message("reconnect_failed", True, port=plan.port, detail=str(error))
+        else:
+            plan.due = monotonic() + RECONNECT_DELAYS[plan.attempts]
 
     def toggle_demo(self):
         if self.demo:
@@ -562,14 +605,15 @@ class SpectrumStudio:
             analyzer = DemoAnalyzer(self.profile)
             self.connected(analyzer, analyzer.read_state(), demo=True)
 
-    def connected(self, analyzer, state, demo=False):
+    def connected(self, analyzer, state, demo=False, *, resume_live=None):
         self.analyzer, self.demo = analyzer, demo
         self.lost_link = False
+        self.reconnect_plan = None
         self.trace_error = None
         self.instrument = state
         self.unreadable_values = {}
         self.single_shot_settings = {}
-        self.live = self.preferences.live_on_connect or demo
+        self.live = (self.preferences.live_on_connect or demo) if resume_live is None else resume_live
         self.next_capture = 0
         self.next_state = monotonic() + 3
         self.failed_state_reads = 0
@@ -578,6 +622,9 @@ class SpectrumStudio:
 
     def disconnect(self, after=None, *, reason=None):
         analyzer = self.analyzer
+        retry = None
+        if reason is not None and not self.demo:
+            retry = ReconnectPlan(self.port.get(), analyzer.baud_rate, self.live, 0)
         self.live = False
         self.set_message("disconnecting")
 
@@ -585,15 +632,17 @@ class SpectrumStudio:
             self.clear_connection()
             if after and not self.closing:
                 after()
-            if reason:
+            if retry is not None and not self.closing:
                 self.lost_link = True
-                self.set_message("link_dropped", True, detail=str(reason))
+                retry.due = monotonic() + RECONNECT_DELAYS[0]
+                self.reconnect_plan = retry
+                self.set_message("reconnect_pending", port=retry.port)
             elif error:
                 self.report_error(error)
 
         def disconnect_analyzer():
             try:
-                analyzer.close()
+                analyzer.close(release_remote=not isinstance(reason, (OSError, ModelMismatch)))
             except (OSError, ProtocolError) as error:
                 return error
             return None
@@ -623,7 +672,8 @@ class SpectrumStudio:
             self.pending_job = job
         else:
             self.set_message("wait")
-        self.sync_view()
+        if kind != "stream":
+            self.sync_view()
 
     def start_job(self, job):
         self.current_job = job
@@ -645,7 +695,10 @@ class SpectrumStudio:
             try:
                 result = future.result()
             except Exception as error:
-                if not self.closing:
+                if job[0] == "reconnecting":
+                    if not self.closing:
+                        self.reconnect_failed(error)
+                elif not self.closing:
                     self.report_error(error)
                     if job[0] == "stream" and isinstance(error, TraceTransferError):
                         # Preserve the last verified trace and the user's Live/Pause choice.
@@ -654,7 +707,13 @@ class SpectrumStudio:
                             self.set_message("trace_retry", True, command=error.command,
                                              count=len(error.response))
                     elif job[0] == "stream":
-                        self.live = False
+                        if isinstance(error, ProtocolError):
+                            self.next_state = 0
+                            self.next_capture = monotonic() + 1
+                            if self.live:
+                                self.set_message("state_retry", True)
+                        else:
+                            self.live = False
                     if job[0] in {"state", "read-settings"}:
                         self.failed_state_reads += 1
                         self.instrument = {}
@@ -663,14 +722,19 @@ class SpectrumStudio:
                             self.set_message("state_retry", True)
                         if self.pending_job and self.pending_job[0] != "disconnecting":
                             self.pending_job = None
-                    port_failed = isinstance(error, (SerialException, OSError)) or self.failed_state_reads >= 3
+                    port_failed = (
+                        isinstance(error, (SerialException, OSError, ModelMismatch)) or self.failed_state_reads >= 3
+                    )
                     releasing = self.pending_job is not None and self.pending_job[0] == "disconnecting"
                     if port_failed and self.analyzer is not None and not releasing:
                         self.pending_job = None
                         self.disconnect(reason=error)
+                    if job[0] == "stream":
+                        self.sync_view()
             else:
                 job[2](result)
-            self.sync_view()
+            if job[0] != "stream":
+                self.sync_view()
 
         if self.future is None:
             if self.closing:
@@ -687,17 +751,22 @@ class SpectrumStudio:
                     self.start_job(("state", self.analyzer.read_state, self.state_received))
                 elif self.live and self.instrument.get("kl") == 1 and now >= self.next_capture:
                     self.capture("stream")
+            elif self.reconnect_plan and monotonic() >= self.reconnect_plan.due:
+                self.retry_connection()
         if self.spectrum and self.preferences.pulse_marker and monotonic() >= self.next_pulse:
             self.update_marker_buttons()
 
     def report_error(self, error):
         if isinstance(error, RemoteReleaseError):
             self.set_message("remote_release_failed", True)
+        elif isinstance(error, DetectionRestoreError):
+            self.set_message("detection_restore_failed", True, field=self.t(error.key), value=error.actual)
         elif isinstance(error, TraceTransferError):
             self.trace_error = error
             self.set_message("trace_transfer_error", True, command=error.command, count=len(error.response))
         else:
-            self.set_message("transfer_error", True, detail=str(error))
+            detail = " ".join((str(error), *getattr(error, "__notes__", ())))
+            self.set_message("transfer_error", True, detail=detail)
 
     def save_trace_diagnostic(self):
         error = self.trace_error
@@ -749,7 +818,7 @@ class SpectrumStudio:
         self.next_capture = monotonic() + self.preferences.stream_interval_ms / 1000
         if self.message[0] in {"trace_transfer_error", "trace_retry", "state_retry"}:
             self.set_message("trace_restored")
-        self.sync_view()
+        self.sync_plot()
 
     def toggle_live(self):
         self.live = not self.live
@@ -814,6 +883,8 @@ class SpectrumStudio:
                     actual = analyzer.set_trace_mode(int(value))
                 else:
                     actual = analyzer.set_value(key, value)
+            except ModelMismatch:
+                raise
             except ProtocolError as error:
                 return None, None, error
             try:
@@ -829,8 +900,6 @@ class SpectrumStudio:
                 return
             if actual is None:
                 self.instrument.pop(key, None)
-                if key not in {"sp", "vm"}:
-                    self.live = False
                 self.next_state = 0
                 self.report_error(read_error)
                 return
@@ -855,8 +924,6 @@ class SpectrumStudio:
                 else:
                     self.set_message("updated", field=self.t(label))
             else:
-                if key not in {"sp", "vm"}:
-                    self.live = False
                 self.next_state = 0
                 self.instrument = {key: actual} if self.profile.settings[key].readable else {}
                 self.report_error(read_error)
@@ -879,6 +946,8 @@ class SpectrumStudio:
             state_before = self.instrument.copy()
             try:
                 reply = analyzer.execute(command)
+            except ModelMismatch:
+                raise
             except (ProtocolError, ValueError) as error:
                 return None, state_before, None, error
             try:
@@ -892,8 +961,6 @@ class SpectrumStudio:
                 key = normalized_command[1:3]
                 if isinstance(error, ProtocolError) and len(normalized_command) > 3:
                     self.instrument.pop(key, None)
-                    if key not in {"sp", "vm"}:
-                        self.live = False
                     self.next_state = 0
                     if normalized_command == "#ss1":
                         self.single_shot_settings = {}
@@ -921,8 +988,6 @@ class SpectrumStudio:
                 self.state_received(state)
                 self.set_message("acknowledged", detail=response if response != "RD" else "")
             else:
-                if normalized_command[1:3] not in {"sp", "vm"}:
-                    self.live = False
                 self.next_state = 0
                 self.instrument = {}
                 self.report_error(error)
@@ -950,7 +1015,9 @@ class SpectrumStudio:
         busy = self.foreground_busy() or self.closing
         remote = online and locked and not busy
         status = "demo_status" if self.demo else "online" if online else "offline"
-        if self.current_job and self.current_job[0] in ("connecting", "disconnecting"):
+        if self.reconnect_plan:
+            status = "reconnect_status"
+        elif self.current_job and self.current_job[0] in ("connecting", "disconnecting"):
             status = self.current_job[0]
         self.status_label.configure(text=self.t(status))
         self.status_dot.configure(fg=self.colors["accent" if online else "dim"])
@@ -999,22 +1066,10 @@ class SpectrumStudio:
                                          if remote else "disabled")
                 control.apply_button.configure(state="normal" if remote else "disabled")
 
-        displayed = self.plot_settings if self.spectrum else self.instrument
-        for key, readout in self.plot_readouts.items():
-            value = displayed.get(key)
-            if self.spectrum:
-                value = {"cf": self.spectrum.center_mhz, "sp": self.spectrum.span_mhz,
-                         "rl": self.spectrum.reference_dbm}.get(key, value)
-            unit = self.profile.settings[key].unit
-            readout.configure(text="—" if value is None else f"{value:g} {unit}")
-        self.peak_button.configure(state="normal" if self.spectrum else "disabled")
-        hint = "trace_start" if online else "trace_hint"
-        if self.plot.spectrum is not self.spectrum or self.plot.empty_hint != hint:
-            self.plot.show(self.spectrum, hint)
-        self.marker_changed()
+        self.sync_plot()
         self.update_message()
 
-        info = ["1.5.3", self.profile.model]
+        info = [APP_VERSION, self.profile.model]
         if online and not self.demo:
             info.extend((f"{self.analyzer.baud_rate} baud", "8N1"))
             if self.analyzer.firmware:
@@ -1030,6 +1085,23 @@ class SpectrumStudio:
             if missing:
                 info.append(self.t("partial_readback"))
         self.footer_info.configure(text="  ·  ".join(info))
+
+    def sync_plot(self):
+        # Live captures update the trace and marker readouts without touching
+        # the instrument controls, which are refreshed when their state changes.
+        displayed = self.plot_settings if self.spectrum else self.instrument
+        if self.spectrum:
+            displayed = displayed | {"cf": self.spectrum.center_mhz, "sp": self.spectrum.span_mhz,
+                                     "rl": self.spectrum.reference_dbm}
+        for key, readout in self.plot_readouts.items():
+            value = displayed.get(key)
+            unit = self.profile.settings[key].unit
+            readout.configure(text="—" if value is None else f"{value:g} {unit}")
+        self.peak_button.configure(state="normal" if self.spectrum else "disabled")
+        hint = "trace_start" if self.analyzer is not None else "trace_hint"
+        if self.plot.spectrum is not self.spectrum or self.plot.empty_hint != hint:
+            self.plot.show(self.spectrum, hint)
+        self.marker_changed()
 
     def marker_changed(self):
         spectrum = self.spectrum
